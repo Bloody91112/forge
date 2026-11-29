@@ -14,7 +14,7 @@ const (
 	DefaultHTTPLoadTesterMaxDuration    = "300"
 	DefaultHTTPLoadTesterMaxInFlight    = "500"
 	DefaultHTTPLoadTesterMaxBodySize    = "1048576"
-	DefaultHTTPLoadTesterRequestTimeout = "5"
+	DefaultHTTPLoadTesterRequestTimeout = "10"
 )
 
 type HTTPTesterConfig struct {
