@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"forge/internal/workeragent/config"
 	"io"
 	"net/http"
 	"net/url"
@@ -51,6 +52,14 @@ type RequestResult struct {
 
 type HTTPLoadTester struct {
 	client *http.Client
+	config config.HTTPTesterConfig
+}
+
+func NewHTTPLoadTester(client *http.Client, config config.HTTPTesterConfig) *HTTPLoadTester {
+	return &HTTPLoadTester{
+		client: client,
+		config: config,
+	}
 }
 
 func (t *HTTPLoadTester) HandleTask(ctx context.Context, task Task) (ServiceResult, error) {
@@ -70,10 +79,6 @@ func (t *HTTPLoadTester) HandleTask(ctx context.Context, task Task) (ServiceResu
 
 	if payload.DurationSeconds <= 0 {
 		return invalidPayloadResult(fmt.Sprintf("duration_seconds should be positive number, got: %d", payload.DurationSeconds)), nil
-	}
-
-	t.client = &http.Client{
-		Timeout: 10 * time.Second,
 	}
 
 	deadline := time.Now().Add(time.Duration(payload.DurationSeconds) * time.Second)

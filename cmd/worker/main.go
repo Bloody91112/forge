@@ -34,18 +34,22 @@ func run() error {
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGTERM, syscall.SIGINT)
 	defer stop()
 
-	httpClient := &http.Client{
-		Timeout: 5 * time.Second,
+	forgeHTTPClient := &http.Client{
+		Timeout: time.Duration(conf.ForgeRequestTimeout) * time.Second,
 	}
 
-	forgeClient, err := forgeapi.NewClient(httpClient, conf.ForgeURL)
+	forgeClient, err := forgeapi.NewClient(forgeHTTPClient, conf.ForgeURL)
 	if err != nil {
 		return err
 	}
 
+	loadTesterClient := &http.Client{
+		Timeout: time.Duration(conf.HTTPTester.MaxTimeout) * time.Second,
+	}
+
 	taskHandlers := map[string]task.ForgeTaskHandler{
 		"sum-numbers": &task.NumbersSummer{},
-		"http-test":   &task.HTTPLoadTester{},
+		"http-test":   task.NewHTTPLoadTester(loadTesterClient, conf.HTTPTester),
 	}
 
 	taskService := task.NewService(taskHandlers)
