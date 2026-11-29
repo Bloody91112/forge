@@ -76,16 +76,17 @@ func Load() (Config, error) {
 		capabilities = append(capabilities, capability)
 	}
 
-	HTTPTesterConfigItem, err := getHTTPLoadTesterValues()
+	httpTesterConfigItem, err := getHTTPLoadTesterValues()
 	if err != nil {
 		return Config{}, err
 	}
 
 	return Config{
-		ForgeURL:       forgeURL,
-		BootstrapToken: bootstrapToken,
-		Capabilities:   capabilities,
-		HTTPTester:     HTTPTesterConfigItem,
+		ForgeURL:            forgeURL,
+		BootstrapToken:      bootstrapToken,
+		Capabilities:        capabilities,
+		HTTPTester:          httpTesterConfigItem,
+		ForgeRequestTimeout: forgeRequestTimeout,
 	}, nil
 }
 
