@@ -3,19 +3,36 @@ package task
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"forge/internal/workeragent/config"
 	"io"
 	"net/http"
 	"net/url"
+	"slices"
+	"strings"
 	"sync"
 	"time"
+
+	"golang.org/x/net/http/httpguts"
+)
+
+const (
+	DefaultMaxInFlight           = 100
+	DefaultRequestTimeoutSeconds = 10
+	DefaultDrainTimeoutSeconds   = 10
 )
 
 type HTTPLoadTesterPayload struct {
-	URL             string `json:"url"`
-	TargetRPS       int    `json:"target_rps"`
-	DurationSeconds int    `json:"duration_seconds"`
+	URL                   string             `json:"url"`
+	Method                string             `json:"method"`
+	TargetRPS             int                `json:"target_rps"`
+	DurationSeconds       int                `json:"duration_seconds"`
+	Headers               *map[string]string `json:"headers"`
+	Body                  *string            `json:"body"`
+	MaxInFlight           *int               `json:"max_in_flight"`
+	RequestTimeoutSeconds *int               `json:"request_timeout_seconds"`
+	DrainTimeoutSeconds   *int               `json:"drain_timeout_seconds"`
 }
 
 type HTTPLoadTesterResult struct {
@@ -63,25 +80,15 @@ func NewHTTPLoadTester(client *http.Client, config config.HTTPTesterConfig) *HTT
 }
 
 func (t *HTTPLoadTester) HandleTask(ctx context.Context, task Task) (ServiceResult, error) {
-	var payload HTTPLoadTesterPayload
+	taskPayload, validationsErrs := t.validateTaskPayload(task.Payload)
 
-	if err := json.Unmarshal(task.Payload, &payload); err != nil {
-		return invalidPayloadResult(fmt.Sprintf("invalid payload: %v", err)), nil
+	if validationsErrs != nil {
+		return invalidPayloadResult(fmt.Sprintf("task payload validation failed: %v", validationsErrs)), nil
 	}
 
-	if !isValidHTTPURL(payload.URL) {
-		return invalidPayloadResult(fmt.Sprintf("url is not valid: %s", payload.URL)), nil
-	}
+	t.client.Timeout = time.Duration(*taskPayload.RequestTimeoutSeconds) * time.Second
 
-	if payload.TargetRPS <= 0 {
-		return invalidPayloadResult(fmt.Sprintf("target_rps should be positive number, got: %d", payload.TargetRPS)), nil
-	}
-
-	if payload.DurationSeconds <= 0 {
-		return invalidPayloadResult(fmt.Sprintf("duration_seconds should be positive number, got: %d", payload.DurationSeconds)), nil
-	}
-
-	deadline := time.Now().Add(time.Duration(payload.DurationSeconds) * time.Second)
+	deadline := time.Now().Add(time.Duration(taskPayload.DurationSeconds) * time.Second)
 	deadlineCtx, callDeadline := context.WithDeadline(ctx, deadline)
 	defer callDeadline()
 
@@ -89,14 +96,14 @@ func (t *HTTPLoadTester) HandleTask(ctx context.Context, task Task) (ServiceResu
 	collectedTotalResult := make(chan HTTPLoadTesterResult, 1)
 
 	go func() {
-		collectedTotalResult <- t.collectResults(payload.TargetRPS, payload.DurationSeconds, resultsCh)
+		collectedTotalResult <- t.collectResults(taskPayload.TargetRPS, taskPayload.DurationSeconds, resultsCh)
 	}()
 
 	var loadsWG sync.WaitGroup
 	var err error
 
 	loadsWG.Go(func() {
-		t.makeOneSecondLoad(deadlineCtx, resultsCh, payload.TargetRPS, payload.URL)
+		t.makeOneSecondLoad(deadlineCtx, resultsCh, taskPayload.TargetRPS, taskPayload.URL)
 	})
 
 	ticker := time.NewTicker(1 * time.Second)
@@ -128,7 +135,7 @@ loop:
 			}
 
 			loadsWG.Go(func() {
-				t.makeOneSecondLoad(deadlineCtx, resultsCh, payload.TargetRPS, payload.URL)
+				t.makeOneSecondLoad(deadlineCtx, resultsCh, taskPayload.TargetRPS, taskPayload.URL)
 			})
 		}
 	}
@@ -253,6 +260,82 @@ func (t *HTTPLoadTester) collectResults(targetRPS int, durationSeconds int, resu
 	return total
 }
 
+func (t *HTTPLoadTester) validateTaskPayload(taskPayload json.RawMessage) (HTTPLoadTesterPayload, error) {
+	var payload HTTPLoadTesterPayload
+
+	if err := json.Unmarshal(taskPayload, &payload); err != nil {
+		return payload, fmt.Errorf("invalid payload: %v", err)
+	}
+
+	var errorsTotal []error
+
+	if !isValidHTTPURL(payload.URL) {
+		errorsTotal = append(errorsTotal, fmt.Errorf("url is not valid: %s", payload.URL))
+	}
+
+	payload.Method = strings.ToUpper(strings.TrimSpace(payload.Method))
+
+	if !slices.Contains([]string{"GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS"}, payload.Method) {
+		errorsTotal = append(errorsTotal, fmt.Errorf("method is not valid: %s", payload.Method))
+	}
+
+	if payload.Headers == nil {
+		payload.Headers = &map[string]string{}
+	}
+
+	errorsTotal = append(errorsTotal, validateHeaders(*payload.Headers)...)
+	errorsTotal = append(errorsTotal, validateBody(payload.Body, t.config.MaxBodySize)...)
+
+	if payload.MaxInFlight == nil {
+		defaultValue := DefaultMaxInFlight
+		payload.MaxInFlight = &defaultValue
+	}
+
+	if *payload.MaxInFlight <= 0 {
+		errorsTotal = append(errorsTotal, fmt.Errorf("max_in_flight should be positive number, got: %d", *payload.MaxInFlight))
+	}
+
+	if *payload.MaxInFlight > t.config.MaxInFlight {
+		errorsTotal = append(errorsTotal, fmt.Errorf("max_in_flight is more than max, value: %d, max: %d", *payload.MaxInFlight, t.config.MaxInFlight))
+	}
+
+	if payload.RequestTimeoutSeconds == nil {
+		defaultValue := DefaultRequestTimeoutSeconds
+		payload.RequestTimeoutSeconds = &defaultValue
+	}
+
+	if *payload.RequestTimeoutSeconds <= 0 {
+		errorsTotal = append(errorsTotal, fmt.Errorf("request_timeout_seconds should be positive number, got: %d", *payload.RequestTimeoutSeconds))
+	}
+
+	if payload.TargetRPS <= 0 {
+		errorsTotal = append(errorsTotal, fmt.Errorf("target_rps should be positive number, got: %d", payload.TargetRPS))
+	}
+
+	if payload.TargetRPS > t.config.MaxRps {
+		errorsTotal = append(errorsTotal, fmt.Errorf("target_rps is more than limit, value: %d, max: %d", payload.TargetRPS, t.config.MaxRps))
+	}
+
+	if payload.DurationSeconds <= 0 {
+		errorsTotal = append(errorsTotal, fmt.Errorf("duration_seconds should be positive number, got: %d", payload.DurationSeconds))
+	}
+
+	if payload.DurationSeconds > t.config.MaxDuration {
+		errorsTotal = append(errorsTotal, fmt.Errorf("duration_seconds is more than limit, value: %d, max: %d", payload.DurationSeconds, t.config.MaxDuration))
+	}
+
+	if payload.DrainTimeoutSeconds == nil {
+		defaultValue := DefaultDrainTimeoutSeconds
+		payload.DrainTimeoutSeconds = &defaultValue
+	}
+
+	if *payload.DrainTimeoutSeconds <= 0 {
+		errorsTotal = append(errorsTotal, fmt.Errorf("drain_timeout_seconds should be positive number, got: %d", *payload.DrainTimeoutSeconds))
+	}
+
+	return payload, errors.Join(errorsTotal...)
+}
+
 func isValidHTTPURL(rawURL string) bool {
 	u, err := url.ParseRequestURI(rawURL)
 	if err != nil {
@@ -264,4 +347,34 @@ func isValidHTTPURL(rawURL string) bool {
 	}
 
 	return true
+}
+
+func validateHeaders(headers map[string]string) []error {
+	var errs []error
+
+	for name, value := range headers {
+		if !httpguts.ValidHeaderFieldName(name) {
+			errs = append(errs, fmt.Errorf("invalid header name: %q", name))
+		}
+
+		if strings.ContainsAny(value, "\r\n") {
+			errs = append(errs, fmt.Errorf("invalid value for header %q", name))
+		}
+	}
+
+	return errs
+}
+
+func validateBody(body *string, maxBodySize int) []error {
+	var errs []error
+
+	if body == nil {
+		return errs
+	}
+
+	if len(*body) > maxBodySize {
+		errs = append(errs, fmt.Errorf("body size exceeds maximum allowed size: %d bytes", maxBodySize))
+	}
+
+	return errs
 }
