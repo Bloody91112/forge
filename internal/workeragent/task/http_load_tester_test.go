@@ -403,7 +403,9 @@ func TestHTTPLoadTester_HandleTask_HTTPResponses(t *testing.T) {
 	}))
 	defer server.Close()
 
-	tester := &HTTPLoadTester{}
+	tester := &HTTPLoadTester{
+		client: server.Client(),
+	}
 
 	task := newHTTPLoadTesterTask(t, server.URL, 4, 1)
 
@@ -476,7 +478,9 @@ func TestHTTPLoadTester_HandleTask_CancelledContextCancelsActiveRequest(t *testi
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 
-	tester := &HTTPLoadTester{}
+	tester := &HTTPLoadTester{
+		client: server.Client(),
+	}
 
 	task := newHTTPLoadTesterTask(t, server.URL, 1, 5)
 
