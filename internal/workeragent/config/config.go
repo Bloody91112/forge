@@ -9,12 +9,11 @@ import (
 )
 
 const (
-	DefaultForgeRequestTimeout          = "10"
-	DefaultHTTPLoadTesterMaxRps         = "500"
-	DefaultHTTPLoadTesterMaxDuration    = "300"
-	DefaultHTTPLoadTesterMaxInFlight    = "500"
-	DefaultHTTPLoadTesterMaxBodySize    = "1048576"
-	DefaultHTTPLoadTesterRequestTimeout = "10"
+	DefaultForgeRequestTimeout       = "10"
+	DefaultHTTPLoadTesterMaxRps      = "500"
+	DefaultHTTPLoadTesterMaxDuration = "300"
+	DefaultHTTPLoadTesterMaxInFlight = "500"
+	DefaultHTTPLoadTesterMaxBodySize = "1048576"
 )
 
 type HTTPTesterConfig struct {
@@ -22,7 +21,6 @@ type HTTPTesterConfig struct {
 	MaxDuration int
 	MaxInFlight int
 	MaxBodySize int
-	MaxTimeout  int
 }
 
 type Config struct {
@@ -125,14 +123,6 @@ func getHTTPLoadTesterValues() (HTTPTesterConfig, error) {
 		errs = append(errs, fmt.Errorf("env WORKER_HTTP_LOAD_TESTER_MAX_BODY_SIZE should be positive number or zero, got: %d", maxBodySize))
 	}
 
-	maxRequestTimeoutString := getEnv("WORKER_HTTP_LOAD_TESTER_REQUEST_TIMEOUT", DefaultHTTPLoadTesterRequestTimeout)
-	maxRequestTimeout, err := strconv.Atoi(maxRequestTimeoutString)
-	if err != nil {
-		errs = append(errs, fmt.Errorf("env WORKER_HTTP_LOAD_TESTER_REQUEST_TIMEOUT is not valid: %s, err: %v", maxRequestTimeoutString, err))
-	} else if maxRequestTimeout <= 0 {
-		errs = append(errs, fmt.Errorf("env WORKER_HTTP_LOAD_TESTER_REQUEST_TIMEOUT should be positive number, got: %d", maxRequestTimeout))
-	}
-
 	joinedErrors := errors.Join(errs...)
 
 	if joinedErrors != nil {
@@ -144,7 +134,6 @@ func getHTTPLoadTesterValues() (HTTPTesterConfig, error) {
 		MaxDuration: maxDuration,
 		MaxInFlight: maxInFlight,
 		MaxBodySize: maxBodySize,
-		MaxTimeout:  maxRequestTimeout,
 	}, nil
 }
 

@@ -43,9 +43,7 @@ func run() error {
 		return err
 	}
 
-	loadTesterClient := &http.Client{
-		Timeout: time.Duration(conf.HTTPTester.MaxTimeout) * time.Second,
-	}
+	loadTesterClient := &http.Client{}
 
 	taskHandlers := map[string]task.ForgeTaskHandler{
 		"sum-numbers": &task.NumbersSummer{},

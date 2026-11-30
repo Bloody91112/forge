@@ -17,7 +17,6 @@ func setBaseEnvironment(t *testing.T) {
 	t.Setenv("WORKER_HTTP_LOAD_TESTER_MAX_DURATION", "")
 	t.Setenv("WORKER_HTTP_LOAD_TESTER_MAX_IN_FLIGHT", "")
 	t.Setenv("WORKER_HTTP_LOAD_TESTER_MAX_BODY_SIZE", "")
-	t.Setenv("WORKER_HTTP_LOAD_TESTER_REQUEST_TIMEOUT", "")
 }
 
 func TestLoadDefaults(t *testing.T) {
@@ -33,7 +32,6 @@ func TestLoadDefaults(t *testing.T) {
 		MaxDuration: 300,
 		MaxInFlight: 500,
 		MaxBodySize: 1048576,
-		MaxTimeout:  10,
 	}
 
 	if got.HTTPTester != want {
@@ -67,7 +65,6 @@ func TestLoadCustomValues(t *testing.T) {
 	t.Setenv("WORKER_HTTP_LOAD_TESTER_MAX_DURATION", "600")
 	t.Setenv("WORKER_HTTP_LOAD_TESTER_MAX_IN_FLIGHT", "250")
 	t.Setenv("WORKER_HTTP_LOAD_TESTER_MAX_BODY_SIZE", "2097152")
-	t.Setenv("WORKER_HTTP_LOAD_TESTER_REQUEST_TIMEOUT", "20")
 
 	got, err := Load()
 	if err != nil {
@@ -79,7 +76,6 @@ func TestLoadCustomValues(t *testing.T) {
 		MaxDuration: 600,
 		MaxInFlight: 250,
 		MaxBodySize: 2097152,
-		MaxTimeout:  20,
 	}
 
 	if got.HTTPTester != want {
@@ -159,11 +155,6 @@ func TestLoadRejectsInvalidNumericValues(t *testing.T) {
 			key:   "WORKER_HTTP_LOAD_TESTER_MAX_BODY_SIZE",
 			value: "abc",
 		},
-		{
-			name:  "HTTP tester request timeout",
-			key:   "WORKER_HTTP_LOAD_TESTER_REQUEST_TIMEOUT",
-			value: "abc",
-		},
 	}
 
 	for _, tt := range tests {
@@ -210,11 +201,6 @@ func TestLoadRejectsNonPositiveValues(t *testing.T) {
 			key:   "WORKER_HTTP_LOAD_TESTER_MAX_BODY_SIZE",
 			value: "-1",
 		},
-		{
-			name:  "HTTP tester request timeout",
-			key:   "WORKER_HTTP_LOAD_TESTER_REQUEST_TIMEOUT",
-			value: "0",
-		},
 	}
 
 	for _, tt := range tests {
@@ -237,7 +223,6 @@ func TestLoadJoinsHTTPTesterValidationErrors(t *testing.T) {
 	t.Setenv("WORKER_HTTP_LOAD_TESTER_MAX_DURATION", "-1")
 	t.Setenv("WORKER_HTTP_LOAD_TESTER_MAX_IN_FLIGHT", "invalid")
 	t.Setenv("WORKER_HTTP_LOAD_TESTER_MAX_BODY_SIZE", "-1")
-	t.Setenv("WORKER_HTTP_LOAD_TESTER_REQUEST_TIMEOUT", "0")
 
 	_, err := Load()
 	if err == nil {
@@ -249,7 +234,6 @@ func TestLoadJoinsHTTPTesterValidationErrors(t *testing.T) {
 		"WORKER_HTTP_LOAD_TESTER_MAX_DURATION",
 		"WORKER_HTTP_LOAD_TESTER_MAX_IN_FLIGHT",
 		"WORKER_HTTP_LOAD_TESTER_MAX_BODY_SIZE",
-		"WORKER_HTTP_LOAD_TESTER_REQUEST_TIMEOUT",
 	} {
 		if !strings.Contains(err.Error(), expected) {
 			t.Errorf("error %q does not contain %q", err, expected)
