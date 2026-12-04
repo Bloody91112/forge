@@ -4,9 +4,11 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"forge/internal/workeragent/config"
 	"math"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -405,6 +407,12 @@ func TestHTTPLoadTester_HandleTask_HTTPResponses(t *testing.T) {
 
 	tester := &HTTPLoadTester{
 		client: server.Client(),
+		config: config.HTTPTesterConfig{
+			MaxRps:      500,
+			MaxDuration: 300,
+			MaxInFlight: 500,
+			MaxBodySize: 1048576,
+		},
 	}
 
 	task := newHTTPLoadTesterTask(t, server.URL, 4, 1)
@@ -480,6 +488,12 @@ func TestHTTPLoadTester_HandleTask_CancelledContextCancelsActiveRequest(t *testi
 
 	tester := &HTTPLoadTester{
 		client: server.Client(),
+		config: config.HTTPTesterConfig{
+			MaxRps:      500,
+			MaxDuration: 300,
+			MaxInFlight: 500,
+			MaxBodySize: 1048576,
+		},
 	}
 
 	task := newHTTPLoadTesterTask(t, server.URL, 1, 5)
@@ -546,6 +560,7 @@ func newHTTPLoadTesterTask(t *testing.T, url string, targetRPS int, durationSeco
 
 	payload, err := json.Marshal(HTTPLoadTesterPayload{
 		URL:             url,
+		Method:          http.MethodGet,
 		TargetRPS:       targetRPS,
 		DurationSeconds: durationSeconds,
 	})
@@ -555,6 +570,181 @@ func newHTTPLoadTesterTask(t *testing.T, url string, targetRPS int, durationSeco
 
 	return Task{
 		Payload: payload,
+	}
+}
+
+func TestHTTPLoadTester_ValidateTaskPayload(t *testing.T) {
+	tester := &HTTPLoadTester{
+		config: config.HTTPTesterConfig{
+			MaxRps:      100,
+			MaxDuration: 60,
+			MaxInFlight: 500,
+			MaxBodySize: 10,
+		},
+	}
+
+	tests := []struct {
+		name        string
+		payload     string
+		wantErr     bool
+		wantErrText string
+		check       func(t *testing.T, got HTTPLoadTesterPayload)
+	}{
+		{
+			name:    "valid payload with defaults",
+			payload: `{"url":"https://example.com","method":"GET","target_rps":10,"duration_seconds":5}`,
+			check: func(t *testing.T, got HTTPLoadTesterPayload) {
+				t.Helper()
+
+				if got.Method != http.MethodGet {
+					t.Errorf("method = %q, want GET", got.Method)
+				}
+				if got.Headers == nil || len(*got.Headers) != 0 {
+					t.Errorf("headers = %v, want empty map", got.Headers)
+				}
+				if got.MaxInFlight == nil || *got.MaxInFlight != DefaultMaxInFlight {
+					t.Errorf("max_in_flight = %v, want %d", got.MaxInFlight, DefaultMaxInFlight)
+				}
+				if got.RequestTimeoutSeconds == nil || *got.RequestTimeoutSeconds != DefaultRequestTimeoutSeconds {
+					t.Errorf("request_timeout_seconds = %v, want %d", got.RequestTimeoutSeconds, DefaultRequestTimeoutSeconds)
+				}
+				if got.DrainTimeoutSeconds == nil || *got.DrainTimeoutSeconds != DefaultDrainTimeoutSeconds {
+					t.Errorf("drain_timeout_seconds = %v, want %d", got.DrainTimeoutSeconds, DefaultDrainTimeoutSeconds)
+				}
+			},
+		},
+		{
+			name:    "method is normalized",
+			payload: `{"url":"https://example.com","method":" post ","target_rps":10,"duration_seconds":5}`,
+			check: func(t *testing.T, got HTTPLoadTesterPayload) {
+				if got.Method != http.MethodPost {
+					t.Errorf("method = %q, want POST", got.Method)
+				}
+			},
+		},
+		{
+			name:    "valid optional fields",
+			payload: `{"url":"https://example.com","method":"POST","target_rps":10,"duration_seconds":5,"headers":{"Content-Type":"application/json"},"body":"{}","max_in_flight":20,"request_timeout_seconds":15,"drain_timeout_seconds":20}`,
+			check: func(t *testing.T, got HTTPLoadTesterPayload) {
+				if *got.MaxInFlight != 20 {
+					t.Errorf("max_in_flight = %d, want 20", *got.MaxInFlight)
+				}
+				if *got.RequestTimeoutSeconds != 15 {
+					t.Errorf("request_timeout_seconds = %d, want 15", *got.RequestTimeoutSeconds)
+				}
+				if *got.DrainTimeoutSeconds != 20 {
+					t.Errorf("drain_timeout_seconds = %d, want 20", *got.DrainTimeoutSeconds)
+				}
+			},
+		},
+		{
+			name:        "invalid JSON",
+			payload:     `{"url":`,
+			wantErr:     true,
+			wantErrText: "invalid payload",
+		},
+		{
+			name:        "invalid URL",
+			payload:     `{"url":"ftp://example.com","method":"GET","target_rps":10,"duration_seconds":5}`,
+			wantErr:     true,
+			wantErrText: "url is not valid",
+		},
+		{
+			name:        "invalid method",
+			payload:     `{"url":"https://example.com","method":"TRACE","target_rps":10,"duration_seconds":5}`,
+			wantErr:     true,
+			wantErrText: "method is not valid",
+		},
+		{
+			name:        "invalid header name",
+			payload:     `{"url":"https://example.com","method":"GET","target_rps":10,"duration_seconds":5,"headers":{"Bad Header":"value"}}`,
+			wantErr:     true,
+			wantErrText: "invalid header name",
+		},
+		{
+			name:        "invalid header value",
+			payload:     "{\"url\":\"https://example.com\",\"method\":\"GET\",\"target_rps\":10,\"duration_seconds\":5,\"headers\":{\"X-Test\":\"bad\\r\\nvalue\"}}",
+			wantErr:     true,
+			wantErrText: "invalid value for header",
+		},
+		{
+			name:        "body exceeds limit",
+			payload:     `{"url":"https://example.com","method":"POST","target_rps":10,"duration_seconds":5,"body":"12345678901"}`,
+			wantErr:     true,
+			wantErrText: "body size exceeds maximum",
+		},
+		{
+			name:        "max in flight is not positive",
+			payload:     `{"url":"https://example.com","method":"GET","target_rps":10,"duration_seconds":5,"max_in_flight":0}`,
+			wantErr:     true,
+			wantErrText: "max_in_flight should be positive",
+		},
+		{
+			name:        "max in flight exceeds worker limit",
+			payload:     `{"url":"https://example.com","method":"GET","target_rps":10,"duration_seconds":5,"max_in_flight":501}`,
+			wantErr:     true,
+			wantErrText: "max_in_flight is more than max",
+		},
+		{
+			name:        "request timeout is not positive",
+			payload:     `{"url":"https://example.com","method":"GET","target_rps":10,"duration_seconds":5,"request_timeout_seconds":0}`,
+			wantErr:     true,
+			wantErrText: "request_timeout_seconds should be positive",
+		},
+		{
+			name:        "drain timeout is not positive",
+			payload:     `{"url":"https://example.com","method":"GET","target_rps":10,"duration_seconds":5,"drain_timeout_seconds":-1}`,
+			wantErr:     true,
+			wantErrText: "drain_timeout_seconds should be positive",
+		},
+		{
+			name:        "target RPS is not positive",
+			payload:     `{"url":"https://example.com","method":"GET","target_rps":0,"duration_seconds":5}`,
+			wantErr:     true,
+			wantErrText: "target_rps should be positive",
+		},
+		{
+			name:        "target RPS exceeds worker limit",
+			payload:     `{"url":"https://example.com","method":"GET","target_rps":101,"duration_seconds":5}`,
+			wantErr:     true,
+			wantErrText: "target_rps is more than limit",
+		},
+		{
+			name:        "duration is not positive",
+			payload:     `{"url":"https://example.com","method":"GET","target_rps":10,"duration_seconds":0}`,
+			wantErr:     true,
+			wantErrText: "duration_seconds should be positive",
+		},
+		{
+			name:        "duration exceeds worker limit",
+			payload:     `{"url":"https://example.com","method":"GET","target_rps":10,"duration_seconds":61}`,
+			wantErr:     true,
+			wantErrText: "duration_seconds is more than limit",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got, err := tester.validateTaskPayload(json.RawMessage(tt.payload))
+
+			if tt.wantErr {
+				if err == nil {
+					t.Fatal("validateTaskPayload() error = nil, want error")
+				}
+				if tt.wantErrText != "" && !strings.Contains(err.Error(), tt.wantErrText) {
+					t.Errorf("error = %q, want it to contain %q", err, tt.wantErrText)
+				}
+				return
+			}
+
+			if err != nil {
+				t.Fatalf("validateTaskPayload() error = %v, want nil", err)
+			}
+
+			if tt.check != nil {
+				tt.check(t, got)
+			}
+		})
 	}
 }
 
