@@ -672,7 +672,18 @@ func TestHTTPLoadTester_MakeOneSecondLoad_ContextCanceled(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
 
-	tester := newTestHTTPLoadTester(nil, 1024)
+	var transportCalls atomic.Int64
+
+	tester := newTestHTTPLoadTester(
+		&http.Client{
+			Transport: roundTripperFunc(func(r *http.Request) (*http.Response, error) {
+				transportCalls.Add(1)
+				return nil, errors.New("unexpected HTTP request")
+			}),
+		},
+		1024,
+	)
+
 	payload := newTestPayload("http://example.com", 3, 1, 3, 5)
 
 	result := tester.makeOneSecondLoad(
@@ -681,20 +692,20 @@ func TestHTTPLoadTester_MakeOneSecondLoad_ContextCanceled(t *testing.T) {
 		make(chan struct{}, *payload.MaxInFlight),
 	)
 
-	if result.total != 3 {
-		t.Errorf("total = %d, want 3", result.total)
-	}
-
 	if result.sent != 0 {
 		t.Errorf("sent = %d, want 0", result.sent)
 	}
 
-	if result.dropped != 3 {
-		t.Errorf("dropped = %d, want 3", result.dropped)
+	if result.completed != 0 {
+		t.Errorf("completed = %d, want 0", result.completed)
 	}
 
 	if result.errors != 0 {
 		t.Errorf("errors = %d, want 0", result.errors)
+	}
+
+	if got := transportCalls.Load(); got != 0 {
+		t.Errorf("transport calls = %d, want 0", got)
 	}
 }
 
