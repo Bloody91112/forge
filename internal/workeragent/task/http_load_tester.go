@@ -48,19 +48,6 @@ type HTTPLoadTesterResult struct {
 	DurationSeconds  int     `json:"duration_seconds"`
 }
 
-type SecondResult struct {
-	total            int
-	sent             int
-	completed        int
-	errors           int
-	dropped          int
-	responseTooLarge int
-	latencyTotal     time.Duration
-	latencyMin       time.Duration
-	latencyMax       time.Duration
-	statusCodes      map[int]int
-}
-
 type RequestResult struct {
 	sent             bool
 	startedAt        time.Time
@@ -93,7 +80,7 @@ func (t *HTTPLoadTester) HandleTask(ctx context.Context, task Task) (ServiceResu
 	deadlineCtx, callDeadline := context.WithDeadline(ctx, deadline)
 	defer callDeadline()
 
-	resultsCh := make(chan SecondResult)
+	requestsCh := make(chan RequestResult)
 	collectedTotalResult := make(chan HTTPLoadTesterResult, 1)
 	semaphore := make(chan struct{}, *taskPayload.MaxInFlight)
 
@@ -102,7 +89,7 @@ func (t *HTTPLoadTester) HandleTask(ctx context.Context, task Task) (ServiceResu
 	}
 
 	go func() {
-		collectedTotalResult <- t.collectResults(taskPayload.TargetRPS, taskPayload.DurationSeconds, resultsCh)
+		collectedTotalResult <- t.collectResults(taskPayload.TargetRPS, taskPayload.DurationSeconds, requestsCh)
 	}()
 
 	var loadsWG sync.WaitGroup
@@ -112,7 +99,7 @@ func (t *HTTPLoadTester) HandleTask(ctx context.Context, task Task) (ServiceResu
 	defer ticker.Stop()
 
 	loadsWG.Go(func() {
-		resultsCh <- t.makeOneSecondLoad(deadlineCtx, taskPayload, semaphore)
+		t.makeOneSecondLoad(deadlineCtx, taskPayload, semaphore, requestsCh)
 	})
 
 loop:
@@ -141,26 +128,24 @@ loop:
 			}
 
 			loadsWG.Go(func() {
-				resultsCh <- t.makeOneSecondLoad(deadlineCtx, taskPayload, semaphore)
+				t.makeOneSecondLoad(deadlineCtx, taskPayload, semaphore, requestsCh)
 			})
 		}
 	}
 
 	loadsWG.Wait()
-	close(resultsCh)
+	close(requestsCh)
 
 	totalResult := <-collectedTotalResult
 
 	return ServiceResult{Result: totalResult}, err
 }
 
-func (t *HTTPLoadTester) makeOneSecondLoad(ctx context.Context, task HTTPLoadTesterPayload, semaphore chan struct{}) SecondResult {
+func (t *HTTPLoadTester) makeOneSecondLoad(ctx context.Context, task HTTPLoadTesterPayload, semaphore chan struct{}, requestsCh chan<- RequestResult) {
 	oneSecCtx, oneSecCancel := context.WithDeadline(ctx, time.Now().Add(time.Second))
 	defer oneSecCancel()
 
 	var wg sync.WaitGroup
-
-	requestsCh := make(chan RequestResult, task.TargetRPS)
 
 	for range task.TargetRPS {
 		wg.Go(func() {
@@ -186,24 +171,34 @@ func (t *HTTPLoadTester) makeOneSecondLoad(ctx context.Context, task HTTPLoadTes
 	}
 
 	wg.Wait()
-	close(requestsCh)
-
-	return composeSecondResult(requestsCh)
 }
 
-func (t *HTTPLoadTester) collectResults(targetRPS int, durationSeconds int, resultCh <-chan SecondResult) HTTPLoadTesterResult {
+func (t *HTTPLoadTester) collectResults(targetRPS int, durationSeconds int, requestsCh <-chan RequestResult) HTTPLoadTesterResult {
 	total := HTTPLoadTesterResult{
 		TargetRPS:       targetRPS,
 		DurationSeconds: durationSeconds,
 	}
 
-	for sr := range resultCh {
-		total.TotalSent += sr.sent
-		total.Completed += sr.completed
-		total.TransportErrors += sr.errors
-		total.Dropped += sr.dropped
-		total.ResponseTooLarge += sr.responseTooLarge
-		total.LatencyTotalMs += float64(sr.latencyTotal) / float64(time.Millisecond)
+	for rr := range requestsCh {
+		if !rr.sent {
+			total.Dropped++
+			continue
+		}
+
+		total.TotalSent++
+
+		if rr.err != nil {
+			total.TransportErrors++
+			continue
+		}
+
+		total.Completed++
+
+		if rr.responseTooLarge {
+			total.ResponseTooLarge++
+		}
+
+		total.LatencyTotalMs += float64(rr.finishedAt.Sub(rr.startedAt)) / float64(time.Millisecond)
 	}
 
 	if durationSeconds > 0 {
@@ -345,47 +340,6 @@ func (t *HTTPLoadTester) sendRequest(ctx context.Context, task HTTPLoadTesterPay
 	result.finishedAt = time.Now()
 
 	return result
-}
-
-func composeSecondResult(requestsCh <-chan RequestResult) SecondResult {
-	sr := SecondResult{statusCodes: make(map[int]int)}
-
-	for rr := range requestsCh {
-		sr.total++
-
-		if !rr.sent {
-			sr.dropped++
-			continue
-		}
-
-		sr.sent++
-
-		if rr.err != nil {
-			sr.errors++
-			continue
-		}
-
-		sr.completed++
-
-		if rr.responseTooLarge {
-			sr.responseTooLarge++
-		}
-
-		sr.statusCodes[rr.statusCode]++
-
-		latency := rr.finishedAt.Sub(rr.startedAt)
-		sr.latencyTotal += latency
-
-		if sr.completed == 1 || latency < sr.latencyMin {
-			sr.latencyMin = latency
-		}
-
-		if latency > sr.latencyMax {
-			sr.latencyMax = latency
-		}
-	}
-
-	return sr
 }
 
 func isValidHTTPURL(rawURL string) bool {

@@ -70,6 +70,43 @@ func newTestTask(
 	return Task{Payload: rawPayload}
 }
 
+func runMakeOneSecondLoad(
+	tester *HTTPLoadTester,
+	ctx context.Context,
+	payload HTTPLoadTesterPayload,
+	semaphore chan struct{},
+) []RequestResult {
+	requestsCh := make(chan RequestResult, payload.TargetRPS)
+
+	tester.makeOneSecondLoad(ctx, payload, semaphore, requestsCh)
+	close(requestsCh)
+
+	var results []RequestResult
+
+	for result := range requestsCh {
+		results = append(results, result)
+	}
+
+	return results
+}
+
+func aggregateRequestResults(
+	tester *HTTPLoadTester,
+	targetRPS int,
+	durationSeconds int,
+	results []RequestResult,
+) HTTPLoadTesterResult {
+	requestsCh := make(chan RequestResult, len(results))
+
+	for _, result := range results {
+		requestsCh <- result
+	}
+
+	close(requestsCh)
+
+	return tester.collectResults(targetRPS, durationSeconds, requestsCh)
+}
+
 func TestIsValidHTTPURL(t *testing.T) {
 	tests := []struct {
 		name string
@@ -374,34 +411,48 @@ func TestHTTPLoadTester_MakeOneSecondLoad_HTTPResponses(t *testing.T) {
 	tester := newTestHTTPLoadTester(server.Client(), 1024)
 	payload := newTestPayload(server.URL, targetRPS, 1, targetRPS, 5)
 
-	result := tester.makeOneSecondLoad(
+	requestResults := runMakeOneSecondLoad(
+		tester,
 		context.Background(),
 		payload,
 		make(chan struct{}, *payload.MaxInFlight),
 	)
 
-	if result.total != targetRPS {
-		t.Errorf("total = %d, want %d", result.total, targetRPS)
+	result := aggregateRequestResults(tester, targetRPS, 1, requestResults)
+
+	if result.TotalSent != targetRPS {
+		t.Errorf("total sent = %d, want %d", result.TotalSent, targetRPS)
 	}
 
-	if result.sent != targetRPS {
-		t.Errorf("sent = %d, want %d", result.sent, targetRPS)
+	if result.Completed != targetRPS {
+		t.Errorf("completed = %d, want %d", result.Completed, targetRPS)
 	}
 
-	if result.completed != targetRPS {
-		t.Errorf("completed = %d, want %d", result.completed, targetRPS)
+	if result.TransportErrors != 0 {
+		t.Errorf("transport errors = %d, want 0", result.TransportErrors)
 	}
 
-	if result.errors != 0 {
-		t.Errorf("errors = %d, want 0", result.errors)
+	if result.Dropped != 0 {
+		t.Errorf("dropped = %d, want 0", result.Dropped)
 	}
 
-	if result.dropped != 0 {
-		t.Errorf("dropped = %d, want 0", result.dropped)
-	}
+	for i, requestResult := range requestResults {
+		if !requestResult.sent {
+			t.Errorf("request result %d: sent = false, want true", i)
+		}
 
-	if got := result.statusCodes[http.StatusServiceUnavailable]; got != targetRPS {
-		t.Errorf("503 responses = %d, want %d", got, targetRPS)
+		if requestResult.err != nil {
+			t.Errorf("request result %d: error = %v, want nil", i, requestResult.err)
+		}
+
+		if requestResult.statusCode != http.StatusServiceUnavailable {
+			t.Errorf(
+				"request result %d: status code = %d, want %d",
+				i,
+				requestResult.statusCode,
+				http.StatusServiceUnavailable,
+			)
+		}
 	}
 
 	if got := requests.Load(); got != targetRPS {
@@ -423,34 +474,44 @@ func TestHTTPLoadTester_MakeOneSecondLoad_TransportErrors(t *testing.T) {
 
 	payload := newTestPayload("http://example.com", 3, 1, 3, 5)
 
-	result := tester.makeOneSecondLoad(
+	requestResults := runMakeOneSecondLoad(
+		tester,
 		context.Background(),
 		payload,
 		make(chan struct{}, *payload.MaxInFlight),
 	)
 
-	if result.total != 3 {
-		t.Errorf("total = %d, want 3", result.total)
+	result := aggregateRequestResults(tester, 3, 1, requestResults)
+
+	if result.TotalSent != 3 {
+		t.Errorf("total sent = %d, want 3", result.TotalSent)
 	}
 
-	if result.sent != 3 {
-		t.Errorf("sent = %d, want 3", result.sent)
+	if result.TransportErrors != 3 {
+		t.Errorf("transport errors = %d, want 3", result.TransportErrors)
 	}
 
-	if result.errors != 3 {
-		t.Errorf("errors = %d, want 3", result.errors)
+	if result.Completed != 0 {
+		t.Errorf("completed = %d, want 0", result.Completed)
 	}
 
-	if result.completed != 0 {
-		t.Errorf("completed = %d, want 0", result.completed)
+	if result.Dropped != 0 {
+		t.Errorf("dropped = %d, want 0", result.Dropped)
 	}
 
-	if result.dropped != 0 {
-		t.Errorf("dropped = %d, want 0", result.dropped)
-	}
+	for i, requestResult := range requestResults {
+		if !requestResult.sent {
+			t.Errorf("request result %d: sent = false, want true", i)
+		}
 
-	if result.responseTooLarge != 0 {
-		t.Errorf("responseTooLarge = %d, want 0", result.responseTooLarge)
+		if !errors.Is(requestResult.err, expectedErr) {
+			t.Errorf(
+				"request result %d: error = %v, want %v",
+				i,
+				requestResult.err,
+				expectedErr,
+			)
+		}
 	}
 }
 
@@ -484,56 +545,89 @@ func TestHTTPLoadTester_MakeOneSecondLoad_MaxInFlight(t *testing.T) {
 	}))
 	defer server.Close()
 
+	releaseClosed := false
+	defer func() {
+		if !releaseClosed {
+			close(release)
+		}
+	}()
+
 	tester := newTestHTTPLoadTester(server.Client(), 1024)
 	payload := newTestPayload(server.URL, targetRPS, 1, maxInFlight, 5)
 
-	resultCh := make(chan SecondResult, 1)
+	requestsCh := make(chan RequestResult, targetRPS)
+	done := make(chan struct{})
 
 	go func() {
-		resultCh <- tester.makeOneSecondLoad(
+		tester.makeOneSecondLoad(
 			context.Background(),
 			payload,
 			make(chan struct{}, maxInFlight),
+			requestsCh,
 		)
+
+		close(requestsCh)
+		close(done)
 	}()
 
 	for range maxInFlight {
 		select {
 		case <-started:
-		case <-time.After(2 * time.Second):
-			close(release)
+		case <-time.After(750 * time.Millisecond):
 			t.Fatal("not all available in-flight slots were used")
 		}
 	}
 
+	var requestResults []RequestResult
+	dropped := 0
+
+	for dropped < targetRPS-maxInFlight {
+		select {
+		case rr := <-requestsCh:
+			requestResults = append(requestResults, rr)
+
+			if !rr.sent {
+				dropped++
+			}
+
+		case <-time.After(750 * time.Millisecond):
+			t.Fatal("not all saturated requests were dropped")
+		}
+	}
+
+	releaseClosed = true
 	close(release)
 
-	var result SecondResult
-
 	select {
-	case result = <-resultCh:
+	case <-done:
 	case <-time.After(3 * time.Second):
 		t.Fatal("makeOneSecondLoad did not return")
 	}
+
+	for rr := range requestsCh {
+		requestResults = append(requestResults, rr)
+	}
+
+	result := aggregateRequestResults(tester, targetRPS, 1, requestResults)
 
 	if got := maxActive.Load(); got > maxInFlight {
 		t.Errorf("max active requests = %d, want <= %d", got, maxInFlight)
 	}
 
-	if result.sent != maxInFlight {
-		t.Errorf("sent = %d, want %d", result.sent, maxInFlight)
+	if result.TotalSent != maxInFlight {
+		t.Errorf("total sent = %d, want %d", result.TotalSent, maxInFlight)
 	}
 
-	if result.dropped != targetRPS-maxInFlight {
-		t.Errorf("dropped = %d, want %d", result.dropped, targetRPS-maxInFlight)
+	if result.Dropped != targetRPS-maxInFlight {
+		t.Errorf("dropped = %d, want %d", result.Dropped, targetRPS-maxInFlight)
 	}
 
-	if result.completed != maxInFlight {
-		t.Errorf("completed = %d, want %d", result.completed, maxInFlight)
+	if result.Completed != maxInFlight {
+		t.Errorf("completed = %d, want %d", result.Completed, maxInFlight)
 	}
 
-	if result.errors != 0 {
-		t.Errorf("errors = %d, want 0", result.errors)
+	if result.TransportErrors != 0 {
+		t.Errorf("transport errors = %d, want 0", result.TransportErrors)
 	}
 }
 
@@ -606,36 +700,36 @@ func TestHTTPLoadTester_SendRequest_ResponseTooLarge(t *testing.T) {
 	tester := newTestHTTPLoadTester(server.Client(), 4)
 	payload := newTestPayload(server.URL, 1, 1, 1, 5)
 
-	result := tester.sendRequest(context.Background(), payload)
+	requestResult := tester.sendRequest(context.Background(), payload)
 
-	if result.err != nil {
-		t.Fatalf("sendRequest() error = %v, want nil", result.err)
+	if requestResult.err != nil {
+		t.Fatalf("sendRequest() error = %v, want nil", requestResult.err)
 	}
 
-	if !result.sent {
+	if !requestResult.sent {
 		t.Fatal("sent = false, want true")
 	}
 
-	if !result.responseTooLarge {
+	if !requestResult.responseTooLarge {
 		t.Fatal("responseTooLarge = false, want true")
 	}
 
-	if result.statusCode != http.StatusOK {
-		t.Errorf("status code = %d, want %d", result.statusCode, http.StatusOK)
+	if requestResult.statusCode != http.StatusOK {
+		t.Errorf("status code = %d, want %d", requestResult.statusCode, http.StatusOK)
 	}
 
-	secondResult := composeSecondResult(singleRequestResult(result))
+	result := aggregateRequestResults(tester, 1, 1, []RequestResult{requestResult})
 
-	if secondResult.completed != 1 {
-		t.Errorf("completed = %d, want 1", secondResult.completed)
+	if result.TotalSent != 1 {
+		t.Errorf("total sent = %d, want 1", result.TotalSent)
 	}
 
-	if secondResult.responseTooLarge != 1 {
-		t.Errorf("responseTooLarge = %d, want 1", secondResult.responseTooLarge)
+	if result.Completed != 1 {
+		t.Errorf("completed = %d, want 1", result.Completed)
 	}
 
-	if secondResult.statusCodes[http.StatusOK] != 1 {
-		t.Errorf("statusCodes[200] = %d, want 1", secondResult.statusCodes[http.StatusOK])
+	if result.ResponseTooLarge != 1 {
+		t.Errorf("responseTooLarge = %d, want 1", result.ResponseTooLarge)
 	}
 }
 
@@ -686,22 +780,17 @@ func TestHTTPLoadTester_MakeOneSecondLoad_ContextCanceled(t *testing.T) {
 
 	payload := newTestPayload("http://example.com", 3, 1, 3, 5)
 
-	result := tester.makeOneSecondLoad(
+	requestResults := runMakeOneSecondLoad(
+		tester,
 		ctx,
 		payload,
 		make(chan struct{}, *payload.MaxInFlight),
 	)
 
-	if result.sent != 0 {
-		t.Errorf("sent = %d, want 0", result.sent)
-	}
-
-	if result.completed != 0 {
-		t.Errorf("completed = %d, want 0", result.completed)
-	}
-
-	if result.errors != 0 {
-		t.Errorf("errors = %d, want 0", result.errors)
+	for _, rr := range requestResults {
+		if rr.sent {
+			t.Error("request was sent despite canceled context")
+		}
 	}
 
 	if got := transportCalls.Load(); got != 0 {
@@ -710,30 +799,32 @@ func TestHTTPLoadTester_MakeOneSecondLoad_ContextCanceled(t *testing.T) {
 }
 
 func TestHTTPLoadTester_CollectResults(t *testing.T) {
-	resultsCh := make(chan SecondResult, 2)
-
-	resultsCh <- SecondResult{
-		total:            3,
-		sent:             2,
-		completed:        1,
-		errors:           1,
-		dropped:          1,
-		responseTooLarge: 1,
-		latencyTotal:     25 * time.Millisecond,
-	}
-
-	resultsCh <- SecondResult{
-		total:        3,
-		sent:         3,
-		completed:    2,
-		errors:       1,
-		latencyTotal: 75 * time.Millisecond,
-	}
-
-	close(resultsCh)
-
 	tester := newTestHTTPLoadTester(nil, 1024)
-	result := tester.collectResults(5, 2, resultsCh)
+
+	start := time.Now()
+
+	requestResults := []RequestResult{
+		{
+			sent:       true,
+			startedAt:  start,
+			finishedAt: start.Add(25 * time.Millisecond),
+		},
+		{
+			sent: true,
+			err:  errors.New("connection refused"),
+		},
+		{
+			sent: false,
+		},
+		{
+			sent:             true,
+			startedAt:        start,
+			finishedAt:       start.Add(75 * time.Millisecond),
+			responseTooLarge: true,
+		},
+	}
+
+	result := aggregateRequestResults(tester, 5, 2, requestResults)
 
 	if result.TargetRPS != 5 {
 		t.Errorf("target RPS = %d, want 5", result.TargetRPS)
@@ -743,16 +834,16 @@ func TestHTTPLoadTester_CollectResults(t *testing.T) {
 		t.Errorf("duration = %d, want 2", result.DurationSeconds)
 	}
 
-	if result.TotalSent != 5 {
-		t.Errorf("total sent = %d, want 5", result.TotalSent)
+	if result.TotalSent != 3 {
+		t.Errorf("total sent = %d, want 3", result.TotalSent)
 	}
 
-	if result.Completed != 3 {
-		t.Errorf("completed = %d, want 3", result.Completed)
+	if result.Completed != 2 {
+		t.Errorf("completed = %d, want 2", result.Completed)
 	}
 
-	if result.TransportErrors != 2 {
-		t.Errorf("transport errors = %d, want 2", result.TransportErrors)
+	if result.TransportErrors != 1 {
+		t.Errorf("transport errors = %d, want 1", result.TransportErrors)
 	}
 
 	if result.Dropped != 1 {
@@ -767,12 +858,12 @@ func TestHTTPLoadTester_CollectResults(t *testing.T) {
 		t.Errorf("total latency = %f, want 100", result.LatencyTotalMs)
 	}
 
-	if result.AvgLatencyMs != 100.0/3.0 {
-		t.Errorf("average latency = %f, want %f", result.AvgLatencyMs, 100.0/3.0)
+	if result.AvgLatencyMs != 50 {
+		t.Errorf("average latency = %f, want 50", result.AvgLatencyMs)
 	}
 
-	if result.ActualRPS != 2.5 {
-		t.Errorf("actual RPS = %f, want 2.5", result.ActualRPS)
+	if result.ActualRPS != 1.5 {
+		t.Errorf("actual RPS = %f, want 1.5", result.ActualRPS)
 	}
 }
 
@@ -956,13 +1047,6 @@ func TestHTTPLoadTester_HandleTask_CanceledContextCancelsActiveRequest(t *testin
 	case <-time.After(3 * time.Second):
 		t.Fatal("HandleTask() did not return after context cancellation")
 	}
-}
-
-func singleRequestResult(result RequestResult) <-chan RequestResult {
-	ch := make(chan RequestResult, 1)
-	ch <- result
-	close(ch)
-	return ch
 }
 
 func ptr[T any](value T) *T {
