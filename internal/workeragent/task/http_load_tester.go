@@ -173,6 +173,10 @@ func (t *HTTPLoadTester) makeOneSecondLoad(ctx context.Context, task HTTPLoadTes
 					<-semaphore
 				}()
 
+				if oneSecCtx.Err() != nil {
+					return
+				}
+
 				requestsCh <- t.sendRequest(ctx, task)
 			default:
 				requestsCh <- RequestResult{}
