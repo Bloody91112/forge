@@ -868,6 +868,11 @@ func TestHTTPLoadTester_CollectResults(t *testing.T) {
 }
 
 func TestHTTPLoadTester_HandleTask_HTTPResponses(t *testing.T) {
+	const (
+		targetRPS = 4
+		duration  = 1
+	)
+
 	var requests atomic.Int64
 
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -877,7 +882,7 @@ func TestHTTPLoadTester_HandleTask_HTTPResponses(t *testing.T) {
 	defer server.Close()
 
 	tester := newTestHTTPLoadTester(server.Client(), 1024)
-	task := newTestTask(t, server.URL, 4, 1)
+	task := newTestTask(t, server.URL, targetRPS, duration)
 
 	result, err := tester.HandleTask(context.Background(), task)
 	if err != nil {
@@ -893,24 +898,20 @@ func TestHTTPLoadTester_HandleTask_HTTPResponses(t *testing.T) {
 		t.Fatalf("result type = %T, want HTTPLoadTesterResult", result.Result)
 	}
 
-	if loadResult.TargetRPS != 4 {
-		t.Errorf("target RPS = %d, want 4", loadResult.TargetRPS)
+	if loadResult.TargetRPS != targetRPS {
+		t.Errorf("target RPS = %d, want %d", loadResult.TargetRPS, targetRPS)
 	}
 
-	if loadResult.DurationSeconds != 1 {
-		t.Errorf("duration = %d, want 1", loadResult.DurationSeconds)
+	if loadResult.DurationSeconds != duration {
+		t.Errorf("duration = %d, want %d", loadResult.DurationSeconds, duration)
 	}
 
-	if loadResult.TotalSent < 4 {
-		t.Errorf("total sent = %d, want at least 4", loadResult.TotalSent)
+	if loadResult.TotalSent != targetRPS*duration {
+		t.Errorf("total sent = %d, want %d", loadResult.TotalSent, targetRPS*duration)
 	}
 
-	if loadResult.Completed != loadResult.TotalSent {
-		t.Errorf(
-			"completed = %d, total sent = %d",
-			loadResult.Completed,
-			loadResult.TotalSent,
-		)
+	if loadResult.Completed != targetRPS*duration {
+		t.Errorf("completed = %d, want %d", loadResult.Completed, targetRPS*duration)
 	}
 
 	if loadResult.TransportErrors != 0 {
@@ -921,8 +922,99 @@ func TestHTTPLoadTester_HandleTask_HTTPResponses(t *testing.T) {
 		t.Errorf("dropped = %d, want 0", loadResult.Dropped)
 	}
 
-	if got := requests.Load(); got != int64(loadResult.TotalSent) {
-		t.Errorf("server received %d requests, result reports %d", got, loadResult.TotalSent)
+	if got := requests.Load(); got != int64(targetRPS*duration) {
+		t.Errorf("server received %d requests, want %d", got, targetRPS*duration)
+	}
+}
+
+func TestHTTPLoadTester_HandleTask_MaxInFlight(t *testing.T) {
+	const (
+		targetRPS             = 4
+		durationSeconds       = 1
+		maxInFlight           = 1
+		requestTimeoutSeconds = 3
+	)
+
+	requestStarted := make(chan struct{}, 1)
+	var transportCalls atomic.Int64
+
+	tester := newTestHTTPLoadTester(
+		&http.Client{
+			Transport: roundTripperFunc(func(r *http.Request) (*http.Response, error) {
+				if transportCalls.Add(1) > 1 {
+					return nil, errors.New("unexpected additional HTTP request")
+				}
+
+				close(requestStarted)
+
+				// Удерживаем единственный in-flight слот до request timeout.
+				<-r.Context().Done()
+
+				return nil, r.Context().Err()
+			}),
+		},
+		1024,
+	)
+
+	payload := HTTPLoadTesterPayload{
+		URL:                   "http://example.com",
+		Method:                http.MethodGet,
+		TargetRPS:             targetRPS,
+		DurationSeconds:       durationSeconds,
+		MaxInFlight:           ptr(maxInFlight),
+		RequestTimeoutSeconds: ptr(requestTimeoutSeconds),
+	}
+
+	rawPayload, err := json.Marshal(payload)
+	if err != nil {
+		t.Fatalf("marshal payload: %v", err)
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	result, err := tester.HandleTask(ctx, Task{Payload: rawPayload})
+	if err != nil {
+		t.Fatalf("HandleTask() error = %v, want nil", err)
+	}
+
+	select {
+	case <-requestStarted:
+	default:
+		t.Fatal("HTTP request was not started")
+	}
+
+	if result.Error != nil {
+		t.Fatalf("HandleTask() returned service error: %+v", result.Error)
+	}
+
+	loadResult, ok := result.Result.(HTTPLoadTesterResult)
+	if !ok {
+		t.Fatalf("result type = %T, want HTTPLoadTesterResult", result.Result)
+	}
+
+	if got := transportCalls.Load(); got != 1 {
+		t.Errorf("transport calls = %d, want 1", got)
+	}
+
+	if loadResult.TotalSent != 1 {
+		t.Errorf("total sent = %d, want 1", loadResult.TotalSent)
+	}
+
+	if loadResult.Dropped != targetRPS*durationSeconds-1 {
+		t.Errorf(
+			"dropped = %d, want %d",
+			loadResult.Dropped,
+			targetRPS*durationSeconds-1,
+		)
+	}
+
+	if loadResult.TransportErrors != 1 {
+		t.Errorf("transport errors = %d, want 1", loadResult.TransportErrors)
+	}
+
+	if loadResult.Completed != 0 {
+		t.Errorf("completed = %d, want 0", loadResult.Completed)
 	}
 }
 
