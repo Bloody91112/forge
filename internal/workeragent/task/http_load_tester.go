@@ -151,38 +151,6 @@ loop:
 	return ServiceResult{Result: totalResult}, err
 }
 
-func (t *HTTPLoadTester) makeOneSecondLoad(ctx context.Context, task HTTPLoadTesterPayload, semaphore chan struct{}, requestsCh chan<- RequestResult) {
-	oneSecCtx, oneSecCancel := context.WithDeadline(ctx, time.Now().Add(time.Second))
-	defer oneSecCancel()
-
-	var wg sync.WaitGroup
-
-	for range task.TargetRPS {
-		wg.Go(func() {
-			select {
-			case <-oneSecCtx.Done():
-				requestsCh <- RequestResult{err: oneSecCtx.Err()}
-				return
-			case semaphore <- struct{}{}:
-				defer func() {
-					<-semaphore
-				}()
-
-				if oneSecCtx.Err() != nil {
-					return
-				}
-
-				requestsCh <- t.sendRequest(ctx, task)
-			default:
-				requestsCh <- RequestResult{}
-				return
-			}
-		})
-	}
-
-	wg.Wait()
-}
-
 func (t *HTTPLoadTester) collectResults(targetRPS int, durationSeconds int, requestsCh <-chan RequestResult) HTTPLoadTesterResult {
 	total := HTTPLoadTesterResult{
 		TargetRPS:       targetRPS,
