@@ -69,74 +69,84 @@ func NewHTTPLoadTester(client *http.Client, config config.HTTPTesterConfig) *HTT
 	}
 }
 
-func (t *HTTPLoadTester) HandleTask(ctx context.Context, task Task) (ServiceResult, error) {
-	taskPayload, validationsErrs := t.validateTaskPayload(task.Payload)
+func (t *HTTPLoadTester) HandleTask(ctx context.Context, inputTask Task) (ServiceResult, error) {
+	task, validationsErrs := t.validateTaskPayload(inputTask.Payload)
 
 	if validationsErrs != nil {
 		return invalidPayloadResult(fmt.Sprintf("task payload validation failed: %v", validationsErrs)), nil
 	}
 
-	deadline := time.Now().Add(time.Duration(taskPayload.DurationSeconds) * time.Second)
-	deadlineCtx, callDeadline := context.WithDeadline(ctx, deadline)
-	defer callDeadline()
-
 	requestsCh := make(chan RequestResult)
-	collectedTotalResult := make(chan HTTPLoadTesterResult, 1)
-	semaphore := make(chan struct{}, *taskPayload.MaxInFlight)
+	totalResultCh := make(chan HTTPLoadTesterResult, 1)
 
 	t.client.CheckRedirect = func(req *http.Request, via []*http.Request) error {
 		return http.ErrUseLastResponse
 	}
 
 	go func() {
-		collectedTotalResult <- t.collectResults(taskPayload.TargetRPS, taskPayload.DurationSeconds, requestsCh)
+		totalResultCh <- t.collectResults(task.TargetRPS, task.DurationSeconds, requestsCh)
 	}()
 
-	var loadsWG sync.WaitGroup
+	var wg sync.WaitGroup
 	var err error
 
-	ticker := time.NewTicker(1 * time.Second)
-	defer ticker.Stop()
+	startAt := time.Now()
+	deadline := startAt.Add(time.Duration(task.DurationSeconds) * time.Second)
+	deadlineCtx, callDeadline := context.WithDeadline(ctx, deadline)
+	defer callDeadline()
 
-	loadsWG.Go(func() {
-		t.makeOneSecondLoad(deadlineCtx, taskPayload, semaphore, requestsCh)
-	})
+	semaphore := make(chan struct{}, *task.MaxInFlight)
 
 loop:
-	for {
-		select {
-		case <-ctx.Done():
-			err = ctx.Err()
-			break loop
-		case <-deadlineCtx.Done():
-			if ctx.Err() != nil {
-				err = ctx.Err()
-			}
-			break loop
-		case <-ticker.C:
-			if ctx.Err() != nil {
-				err = ctx.Err()
-				break loop
-			}
+	for slotIndex := range task.TargetRPS * task.DurationSeconds {
+		startOffset := time.Duration(slotIndex) * time.Second / time.Duration(task.TargetRPS)
+		scheduledAt := startAt.Add(startOffset)
+		timer := time.NewTimer(time.Until(scheduledAt))
 
+		select {
+		case <-timer.C:
 			if deadlineCtx.Err() != nil {
 				break loop
 			}
 
-			if !time.Now().Before(deadline) {
-				break loop
+			select {
+			case semaphore <- struct{}{}:
+				wg.Go(func() {
+					defer func() {
+						<-semaphore
+					}()
+
+					requestsCh <- t.sendRequest(ctx, task)
+				})
+			default:
+				requestsCh <- RequestResult{}
 			}
 
-			loadsWG.Go(func() {
-				t.makeOneSecondLoad(deadlineCtx, taskPayload, semaphore, requestsCh)
-			})
+		case <-deadlineCtx.Done():
+
+			timer.Stop()
+			if ctx.Err() != nil {
+				err = ctx.Err()
+			}
+			break loop
+		case <-ctx.Done():
+			timer.Stop()
+			err = ctx.Err()
+			break loop
 		}
+		timer.Stop()
 	}
 
-	loadsWG.Wait()
+	<-deadlineCtx.Done()
+
+	if ctx.Err() != nil {
+		err = ctx.Err()
+	}
+
+	wg.Wait()
 	close(requestsCh)
 
-	totalResult := <-collectedTotalResult
+	totalResult := <-totalResultCh
 
 	return ServiceResult{Result: totalResult}, err
 }
