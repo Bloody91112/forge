@@ -21,6 +21,7 @@ const (
 	DefaultMaxInFlight           = 100
 	DefaultRequestTimeoutSeconds = 10
 	DefaultDrainTimeoutSeconds   = 10
+	SchedulerMaxLag              = 100 * time.Millisecond
 )
 
 type HTTPLoadTesterPayload struct {
@@ -42,6 +43,7 @@ type HTTPLoadTesterResult struct {
 	Completed        int     `json:"completed"`
 	TransportErrors  int     `json:"transport_errors"`
 	Dropped          int     `json:"dropped"`
+	SchedulerDropped int     `json:"scheduler_dropped"`
 	ResponseTooLarge int     `json:"response_too_large"`
 	LatencyTotalMs   float64 `json:"latency_total_ms"`
 	AvgLatencyMs     float64 `json:"avg_latency_ms"`
@@ -55,6 +57,7 @@ type RequestResult struct {
 	statusCode       int
 	err              error
 	responseTooLarge bool
+	schedulerDropped bool
 }
 
 type HTTPLoadTester struct {
@@ -87,8 +90,17 @@ func (t *HTTPLoadTester) HandleTask(ctx context.Context, inputTask Task) (Servic
 		totalResultCh <- t.collectResults(task.TargetRPS, task.DurationSeconds, requestsCh)
 	}()
 
+	err := t.startTest(ctx, task, requestsCh)
+
+	close(requestsCh)
+
+	totalResult := <-totalResultCh
+
+	return ServiceResult{Result: totalResult}, err
+}
+
+func (t *HTTPLoadTester) startTest(ctx context.Context, task HTTPLoadTesterPayload, requestsCh chan<- RequestResult) error {
 	var wg sync.WaitGroup
-	var err error
 
 	startAt := time.Now()
 	deadline := startAt.Add(time.Duration(task.DurationSeconds) * time.Second)
@@ -96,17 +108,26 @@ func (t *HTTPLoadTester) HandleTask(ctx context.Context, inputTask Task) (Servic
 	defer callDeadline()
 
 	semaphore := make(chan struct{}, *task.MaxInFlight)
+	var err error
 
 loop:
 	for slotIndex := range task.TargetRPS * task.DurationSeconds {
 		startOffset := time.Duration(slotIndex) * time.Second / time.Duration(task.TargetRPS)
 		scheduledAt := startAt.Add(startOffset)
+
 		timer := time.NewTimer(time.Until(scheduledAt))
 
 		select {
 		case <-timer.C:
 			if deadlineCtx.Err() != nil {
 				break loop
+			}
+
+			schedulerLag := time.Now().Sub(scheduledAt)
+
+			if schedulerLag > SchedulerMaxLag {
+				requestsCh <- RequestResult{schedulerDropped: true}
+				continue
 			}
 
 			select {
@@ -123,7 +144,6 @@ loop:
 			}
 
 		case <-deadlineCtx.Done():
-
 			timer.Stop()
 			if ctx.Err() != nil {
 				err = ctx.Err()
@@ -144,11 +164,8 @@ loop:
 	}
 
 	wg.Wait()
-	close(requestsCh)
 
-	totalResult := <-totalResultCh
-
-	return ServiceResult{Result: totalResult}, err
+	return err
 }
 
 func (t *HTTPLoadTester) collectResults(targetRPS int, durationSeconds int, requestsCh <-chan RequestResult) HTTPLoadTesterResult {
@@ -158,6 +175,11 @@ func (t *HTTPLoadTester) collectResults(targetRPS int, durationSeconds int, requ
 	}
 
 	for rr := range requestsCh {
+		if rr.schedulerDropped {
+			total.SchedulerDropped++
+			continue
+		}
+
 		if !rr.sent {
 			total.Dropped++
 			continue
