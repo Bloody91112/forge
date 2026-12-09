@@ -531,6 +531,12 @@ func TestHTTPLoadTester_CollectResults(t *testing.T) {
 			finishedAt:       start.Add(75 * time.Millisecond),
 			responseTooLarge: true,
 		},
+		{
+			schedulerDropped: true,
+		},
+		{
+			schedulerDropped: true,
+		},
 	}
 
 	result := aggregateRequestResults(tester, 5, 2, requestResults)
@@ -557,6 +563,10 @@ func TestHTTPLoadTester_CollectResults(t *testing.T) {
 
 	if result.Dropped != 1 {
 		t.Errorf("dropped = %d, want 1", result.Dropped)
+	}
+
+	if result.SchedulerDropped != 2 {
+		t.Errorf("scheduler dropped = %d, want 2", result.SchedulerDropped)
 	}
 
 	if result.ResponseTooLarge != 1 {
@@ -629,6 +639,10 @@ func TestHTTPLoadTester_HandleTask_HTTPResponses(t *testing.T) {
 
 	if loadResult.Dropped != 0 {
 		t.Errorf("dropped = %d, want 0", loadResult.Dropped)
+	}
+
+	if loadResult.SchedulerDropped != 0 {
+		t.Errorf("scheduler dropped = %d, want 0", loadResult.SchedulerDropped)
 	}
 
 	if got := requests.Load(); got != int64(targetRPS*duration) {
@@ -716,6 +730,10 @@ func TestHTTPLoadTester_HandleTask_MaxInFlight(t *testing.T) {
 			loadResult.Dropped,
 			targetRPS*durationSeconds-1,
 		)
+	}
+
+	if loadResult.SchedulerDropped != 0 {
+		t.Errorf("scheduler dropped = %d, want 0", loadResult.SchedulerDropped)
 	}
 
 	if loadResult.TransportErrors != 1 {
