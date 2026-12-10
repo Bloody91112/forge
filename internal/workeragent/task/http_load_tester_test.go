@@ -514,28 +514,34 @@ func TestHTTPLoadTester_CollectResults(t *testing.T) {
 
 	requestResults := []RequestResult{
 		{
-			sent:       true,
-			startedAt:  start,
-			finishedAt: start.Add(25 * time.Millisecond),
+			sent:         true,
+			startedAt:    start,
+			finishedAt:   start.Add(25 * time.Millisecond),
+			schedulerLag: 10 * time.Millisecond,
 		},
 		{
-			sent: true,
-			err:  errors.New("connection refused"),
+			sent:         true,
+			err:          errors.New("connection refused"),
+			schedulerLag: 30 * time.Millisecond,
 		},
 		{
-			sent: false,
+			sent:         false,
+			schedulerLag: 40 * time.Millisecond,
 		},
 		{
 			sent:             true,
 			startedAt:        start,
 			finishedAt:       start.Add(75 * time.Millisecond),
 			responseTooLarge: true,
+			schedulerLag:     20 * time.Millisecond,
 		},
 		{
 			schedulerDropped: true,
+			schedulerLag:     150 * time.Millisecond,
 		},
 		{
 			schedulerDropped: true,
+			schedulerLag:     200 * time.Millisecond,
 		},
 	}
 
@@ -583,6 +589,14 @@ func TestHTTPLoadTester_CollectResults(t *testing.T) {
 
 	if result.ActualRPS != 1.5 {
 		t.Errorf("actual RPS = %f, want 1.5", result.ActualRPS)
+	}
+
+	if result.SchedulerTotalLagMs != 450 {
+		t.Errorf("scheduler total lag = %f, want 450", result.SchedulerTotalLagMs)
+	}
+
+	if result.AvgSchedulerLagMs != 45 {
+		t.Errorf("average scheduler lag = %f, want 45", result.AvgSchedulerLagMs)
 	}
 }
 
