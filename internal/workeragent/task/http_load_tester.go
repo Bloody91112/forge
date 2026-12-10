@@ -37,17 +37,19 @@ type HTTPLoadTesterPayload struct {
 }
 
 type HTTPLoadTesterResult struct {
-	TargetRPS        int     `json:"target_rps"`
-	ActualRPS        float64 `json:"actual_rps"`
-	TotalSent        int     `json:"total_sent"`
-	Completed        int     `json:"completed"`
-	TransportErrors  int     `json:"transport_errors"`
-	Dropped          int     `json:"dropped"`
-	SchedulerDropped int     `json:"scheduler_dropped"`
-	ResponseTooLarge int     `json:"response_too_large"`
-	LatencyTotalMs   float64 `json:"latency_total_ms"`
-	AvgLatencyMs     float64 `json:"avg_latency_ms"`
-	DurationSeconds  int     `json:"duration_seconds"`
+	TargetRPS           int     `json:"target_rps"`
+	ActualRPS           float64 `json:"actual_rps"`
+	TotalSent           int     `json:"total_sent"`
+	Completed           int     `json:"completed"`
+	TransportErrors     int     `json:"transport_errors"`
+	Dropped             int     `json:"dropped"`
+	SchedulerDropped    int     `json:"scheduler_dropped"`
+	SchedulerTotalLagMs float64 `json:"scheduler_total_lag_ms"`
+	AvgSchedulerLagMs   float64 `json:"avg_scheduler_lag_ms"`
+	ResponseTooLarge    int     `json:"response_too_large"`
+	LatencyTotalMs      float64 `json:"latency_total_ms"`
+	AvgLatencyMs        float64 `json:"avg_latency_ms"`
+	DurationSeconds     int     `json:"duration_seconds"`
 }
 
 type RequestResult struct {
@@ -58,6 +60,7 @@ type RequestResult struct {
 	err              error
 	responseTooLarge bool
 	schedulerDropped bool
+	schedulerLag     time.Duration
 }
 
 type HTTPLoadTester struct {
@@ -126,7 +129,10 @@ loop:
 			schedulerLag := time.Now().Sub(scheduledAt)
 
 			if schedulerLag > SchedulerMaxLag {
-				requestsCh <- RequestResult{schedulerDropped: true}
+				requestsCh <- RequestResult{
+					schedulerDropped: true,
+					schedulerLag:     schedulerLag,
+				}
 				continue
 			}
 
@@ -137,12 +143,13 @@ loop:
 						<-semaphore
 					}()
 
-					requestsCh <- t.sendRequest(ctx, task)
+					requestsResult := t.sendRequest(ctx, task)
+					requestsResult.schedulerLag = schedulerLag
+					requestsCh <- requestsResult
 				})
 			default:
-				requestsCh <- RequestResult{}
+				requestsCh <- RequestResult{schedulerLag: schedulerLag}
 			}
-
 		case <-deadlineCtx.Done():
 			timer.Stop()
 			if ctx.Err() != nil {
@@ -175,6 +182,8 @@ func (t *HTTPLoadTester) collectResults(targetRPS int, durationSeconds int, requ
 	}
 
 	for rr := range requestsCh {
+		total.SchedulerTotalLagMs += float64(rr.schedulerLag) / float64(time.Millisecond)
+
 		if rr.schedulerDropped {
 			total.SchedulerDropped++
 			continue
@@ -207,6 +216,12 @@ func (t *HTTPLoadTester) collectResults(targetRPS int, durationSeconds int, requ
 
 	if total.Completed > 0 {
 		total.AvgLatencyMs = total.LatencyTotalMs / float64(total.Completed)
+	}
+
+	totalScheduled := float64(targetRPS) * float64(durationSeconds)
+
+	if totalScheduled > 0 {
+		total.AvgSchedulerLagMs = total.SchedulerTotalLagMs / totalScheduled
 	}
 
 	return total
