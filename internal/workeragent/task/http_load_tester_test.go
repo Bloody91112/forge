@@ -806,6 +806,108 @@ func TestHTTPLoadTester_HandleTask_DoesNotFollowRedirects(t *testing.T) {
 	}
 }
 
+func TestHTTPLoadTester_HandleTask_DrainTimeoutCancelsActiveRequests(t *testing.T) {
+	requestCanceled := make(chan struct{}, 1)
+
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		<-r.Context().Done()
+		requestCanceled <- struct{}{}
+	}))
+	defer server.Close()
+
+	tester := newTestHTTPLoadTester(server.Client(), 1024)
+
+	payload := newTestPayload(server.URL, 1, 1, 1, 5)
+	payload.DrainTimeoutSeconds = ptr(1)
+
+	rawPayload, err := json.Marshal(payload)
+	if err != nil {
+		t.Fatalf("marshal payload: %v", err)
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	result, err := tester.HandleTask(ctx, Task{Payload: rawPayload})
+	if err != nil {
+		t.Fatalf("HandleTask() error = %v, want nil", err)
+	}
+
+	if result.Error != nil {
+		t.Fatalf("service error = %+v, want nil", result.Error)
+	}
+
+	select {
+	case <-requestCanceled:
+	case <-time.After(time.Second):
+		t.Fatal("HTTP request was not canceled after drain timeout")
+	}
+
+	loadResult, ok := result.Result.(HTTPLoadTesterResult)
+	if !ok {
+		t.Fatalf("result type = %T, want HTTPLoadTesterResult", result.Result)
+	}
+
+	if loadResult.TotalSent != 1 {
+		t.Errorf("total sent = %d, want 1", loadResult.TotalSent)
+	}
+
+	if loadResult.TransportErrors != 1 {
+		t.Errorf("transport errors = %d, want 1", loadResult.TransportErrors)
+	}
+
+	if loadResult.Completed != 0 {
+		t.Errorf("completed = %d, want 0", loadResult.Completed)
+	}
+}
+
+func TestHTTPLoadTester_HandleTask_DrainsCompletedRequests(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		time.Sleep(1100 * time.Millisecond)
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer server.Close()
+
+	tester := newTestHTTPLoadTester(server.Client(), 1024)
+
+	payload := newTestPayload(server.URL, 1, 1, 1, 5)
+	payload.DrainTimeoutSeconds = ptr(2)
+
+	rawPayload, err := json.Marshal(payload)
+	if err != nil {
+		t.Fatalf("marshal payload: %v", err)
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	result, err := tester.HandleTask(ctx, Task{Payload: rawPayload})
+	if err != nil {
+		t.Fatalf("HandleTask() error = %v, want nil", err)
+	}
+
+	if result.Error != nil {
+		t.Fatalf("service error = %+v, want nil", result.Error)
+	}
+
+	loadResult, ok := result.Result.(HTTPLoadTesterResult)
+	if !ok {
+		t.Fatalf("result type = %T, want HTTPLoadTesterResult", result.Result)
+	}
+
+	if loadResult.TotalSent != 1 {
+		t.Errorf("total sent = %d, want 1", loadResult.TotalSent)
+	}
+
+	if loadResult.Completed != 1 {
+		t.Errorf("completed = %d, want 1", loadResult.Completed)
+	}
+
+	if loadResult.TransportErrors != 0 {
+		t.Errorf("transport errors = %d, want 0", loadResult.TransportErrors)
+	}
+}
+
 func TestHTTPLoadTester_HandleTask_CanceledContextCancelsActiveRequest(t *testing.T) {
 	requestStarted := make(chan struct{}, 1)
 	requestCanceled := make(chan struct{}, 1)
