@@ -110,6 +110,9 @@ func (t *HTTPLoadTester) startTest(ctx context.Context, task HTTPLoadTesterPaylo
 	deadlineCtx, callDeadline := context.WithDeadline(ctx, deadline)
 	defer callDeadline()
 
+	requestsCtx, callRequestsEnd := context.WithCancel(ctx)
+	defer callRequestsEnd()
+
 	semaphore := make(chan struct{}, *task.MaxInFlight)
 	var err error
 
@@ -143,7 +146,7 @@ loop:
 						<-semaphore
 					}()
 
-					requestsResult := t.sendRequest(ctx, task)
+					requestsResult := t.sendRequest(requestsCtx, task)
 					requestsResult.schedulerLag = schedulerLag
 					requestsCh <- requestsResult
 				})
@@ -170,7 +173,22 @@ loop:
 		err = ctx.Err()
 	}
 
-	wg.Wait()
+	requestsDone := make(chan struct{})
+
+	go func() {
+		wg.Wait()
+		close(requestsDone)
+	}()
+
+	drainTimer := time.NewTimer(time.Duration(*task.DrainTimeoutSeconds) * time.Second)
+	defer drainTimer.Stop()
+
+	select {
+	case <-drainTimer.C:
+		callRequestsEnd()
+		<-requestsDone
+	case <-requestsDone:
+	}
 
 	return err
 }
