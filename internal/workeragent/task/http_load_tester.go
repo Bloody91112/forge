@@ -2,6 +2,7 @@ package task
 
 import (
 	"context"
+	"crypto/tls"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -70,9 +71,60 @@ type HTTPLoadTester struct {
 
 func NewHTTPLoadTester(client *http.Client, config config.HTTPTesterConfig) *HTTPLoadTester {
 	return &HTTPLoadTester{
-		client: client,
+		client: newHTTPLoadTesterHTTPClient(client, config.MaxInFlight),
 		config: config,
 	}
+}
+
+func newHTTPLoadTesterHTTPClient(client *http.Client, maxConnections int) *http.Client {
+	if client == nil {
+		client = &http.Client{}
+	}
+
+	if maxConnections <= 0 {
+		maxConnections = DefaultMaxInFlight
+	}
+
+	configuredClient := *client
+
+	baseTransport := configuredClient.Transport
+	if baseTransport == nil {
+		baseTransport = http.DefaultTransport
+	}
+
+	if transport, ok := baseTransport.(*http.Transport); ok {
+		configuredTransport := transport.Clone()
+
+		configuredTransport.MaxIdleConns = maxConnections
+		configuredTransport.MaxIdleConnsPerHost = maxConnections
+		configuredTransport.MaxConnsPerHost = maxConnections
+		configuredTransport.DisableKeepAlives = false
+		configuredTransport.ForceAttemptHTTP2 = false
+
+		protocols := new(http.Protocols)
+		protocols.SetHTTP1(true)
+
+		configuredTransport.Protocols = protocols
+		configuredTransport.TLSNextProto = make(
+			map[string]func(authority string, conn *tls.Conn) http.RoundTripper,
+		)
+
+		if configuredTransport.TLSClientConfig != nil {
+			tlsConfig := configuredTransport.TLSClientConfig.Clone()
+			tlsConfig.NextProtos = []string{"http/1.1"}
+			configuredTransport.TLSClientConfig = tlsConfig
+		}
+
+		configuredClient.Transport = configuredTransport
+	} else {
+		configuredClient.Transport = baseTransport
+	}
+
+	configuredClient.CheckRedirect = func(req *http.Request, via []*http.Request) error {
+		return http.ErrUseLastResponse
+	}
+
+	return &configuredClient
 }
 
 func (t *HTTPLoadTester) HandleTask(ctx context.Context, inputTask Task) (ServiceResult, error) {
@@ -82,7 +134,7 @@ func (t *HTTPLoadTester) HandleTask(ctx context.Context, inputTask Task) (Servic
 		return invalidPayloadResult(fmt.Sprintf("task payload validation failed: %v", validationsErrs)), nil
 	}
 
-	requestsCh := make(chan RequestResult)
+	requestsCh := make(chan RequestResult, *task.MaxInFlight)
 	totalResultCh := make(chan HTTPLoadTesterResult, 1)
 
 	t.client.CheckRedirect = func(req *http.Request, via []*http.Request) error {
@@ -116,12 +168,17 @@ func (t *HTTPLoadTester) startTest(ctx context.Context, task HTTPLoadTesterPaylo
 	semaphore := make(chan struct{}, *task.MaxInFlight)
 	var err error
 
+	timer := time.NewTimer(0)
+	defer timer.Stop()
+
 loop:
 	for slotIndex := range task.TargetRPS * task.DurationSeconds {
 		startOffset := time.Duration(slotIndex) * time.Second / time.Duration(task.TargetRPS)
 		scheduledAt := startAt.Add(startOffset)
 
-		timer := time.NewTimer(time.Until(scheduledAt))
+		if slotIndex > 0 {
+			timer.Reset(time.Until(scheduledAt))
+		}
 
 		select {
 		case <-timer.C:
@@ -154,17 +211,14 @@ loop:
 				requestsCh <- RequestResult{schedulerLag: schedulerLag}
 			}
 		case <-deadlineCtx.Done():
-			timer.Stop()
 			if ctx.Err() != nil {
 				err = ctx.Err()
 			}
 			break loop
 		case <-ctx.Done():
-			timer.Stop()
 			err = ctx.Err()
 			break loop
 		}
-		timer.Stop()
 	}
 
 	<-deadlineCtx.Done()

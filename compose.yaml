@@ -91,6 +91,7 @@ services:
       WORKER_FORGE_URL: http://forge:8080
       WORKER_BOOTSTRAP_TOKEN: ${WORKER_BOOTSTRAP_TOKEN}
       WORKER_CAPABILITIES: ${WORKER_CAPABILITIES}
+      WORKER_HTTP_LOAD_TESTER_MAX_RPS: "2000"
     depends_on:
       forge:
         condition: service_started
