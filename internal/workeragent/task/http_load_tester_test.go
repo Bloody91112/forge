@@ -6,10 +6,13 @@ import (
 	"errors"
 	"forge/internal/workeragent/config"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"strings"
 	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 )
@@ -20,7 +23,7 @@ func newTestHTTPLoadTester(client *http.Client, maxBodySize int) *HTTPLoadTester
 	}
 
 	return &HTTPLoadTester{
-		client: client,
+		client: newHTTPLoadTesterHTTPClient(client, 500),
 		config: config.HTTPTesterConfig{
 			MaxRps:      500,
 			MaxDuration: 300,
@@ -422,6 +425,10 @@ func TestHTTPLoadTester_SendRequest_MethodHeadersAndBody(t *testing.T) {
 		t.Errorf("status code = %d, want %d", result.statusCode, http.StatusCreated)
 	}
 
+	if !result.requestsWritten {
+		t.Error("requestsWritten = false, want true")
+	}
+
 	if receivedMethod != http.MethodPost {
 		t.Errorf("method = %q, want POST", receivedMethod)
 	}
@@ -514,15 +521,22 @@ func TestHTTPLoadTester_CollectResults(t *testing.T) {
 
 	requestResults := []RequestResult{
 		{
-			sent:         true,
-			startedAt:    start,
-			finishedAt:   start.Add(25 * time.Millisecond),
-			schedulerLag: 10 * time.Millisecond,
+			sent:            true,
+			startedAt:       start,
+			finishedAt:      start.Add(25 * time.Millisecond),
+			statusCode:      http.StatusOK,
+			requestsWritten: true,
+			schedulerLag:    10 * time.Millisecond,
 		},
 		{
-			sent:         true,
-			err:          errors.New("connection refused"),
-			schedulerLag: 30 * time.Millisecond,
+			sent:                 true,
+			startedAt:            start,
+			finishedAt:           start.Add(50 * time.Millisecond),
+			err:                  errors.New("connection refused"),
+			transportErrorType:   "connection_refused",
+			transportErrorSample: "connection_refused: connection refused",
+			requestsWritten:      true,
+			schedulerLag:         30 * time.Millisecond,
 		},
 		{
 			sent:         false,
@@ -533,6 +547,8 @@ func TestHTTPLoadTester_CollectResults(t *testing.T) {
 			startedAt:        start,
 			finishedAt:       start.Add(75 * time.Millisecond),
 			responseTooLarge: true,
+			statusCode:       http.StatusRequestEntityTooLarge,
+			requestsWritten:  true,
 			schedulerLag:     20 * time.Millisecond,
 		},
 		{
@@ -579,16 +595,36 @@ func TestHTTPLoadTester_CollectResults(t *testing.T) {
 		t.Errorf("response too large = %d, want 1", result.ResponseTooLarge)
 	}
 
-	if result.LatencyTotalMs != 100 {
-		t.Errorf("total latency = %f, want 100", result.LatencyTotalMs)
+	if result.LatencyTotalMs != 150 {
+		t.Errorf("total latency = %f, want 150", result.LatencyTotalMs)
 	}
 
 	if result.AvgLatencyMs != 50 {
 		t.Errorf("average latency = %f, want 50", result.AvgLatencyMs)
 	}
 
+	if result.RequestsWritten != 3 {
+		t.Errorf("requests written = %d, want 3", result.RequestsWritten)
+	}
+
+	if result.HTTPStatusCodes["200"] != 1 || result.HTTPStatusCodes["413"] != 1 {
+		t.Errorf("HTTP status codes = %v, want 200:1 and 413:1", result.HTTPStatusCodes)
+	}
+
+	if result.TransportErrorTypes["connection_refused"] != 1 {
+		t.Errorf("transport error types = %v, want connection_refused:1", result.TransportErrorTypes)
+	}
+
+	if len(result.TransportErrorSamples) != 1 {
+		t.Errorf("transport error samples = %v, want 1 sample", result.TransportErrorSamples)
+	}
+
 	if result.ActualRPS != 1.5 {
 		t.Errorf("actual RPS = %f, want 1.5", result.ActualRPS)
+	}
+
+	if result.ActualDurationMs != 0 {
+		t.Errorf("actual duration = %f, want 0 before HandleTask sets it", result.ActualDurationMs)
 	}
 
 	if result.SchedulerTotalLagMs != 450 {
@@ -649,6 +685,18 @@ func TestHTTPLoadTester_HandleTask_HTTPResponses(t *testing.T) {
 
 	if loadResult.TransportErrors != 0 {
 		t.Errorf("transport errors = %d, want 0", loadResult.TransportErrors)
+	}
+
+	if loadResult.HTTPStatusCodes["500"] != targetRPS*duration {
+		t.Errorf("HTTP status codes = %v, want 500:%d", loadResult.HTTPStatusCodes, targetRPS*duration)
+	}
+
+	if loadResult.RequestsWritten != targetRPS*duration {
+		t.Errorf("requests written = %d, want %d", loadResult.RequestsWritten, targetRPS*duration)
+	}
+
+	if loadResult.ActualDurationMs <= 0 {
+		t.Errorf("actual duration = %f, want positive", loadResult.ActualDurationMs)
 	}
 
 	if loadResult.Dropped != 0 {
@@ -981,6 +1029,74 @@ func TestHTTPLoadTester_HandleTask_CanceledContextCancelsActiveRequest(t *testin
 
 	case <-time.After(3 * time.Second):
 		t.Fatal("HandleTask() did not return after context cancellation")
+	}
+}
+
+func TestClassifyTransportError(t *testing.T) {
+	tests := []struct {
+		name string
+		err  error
+		want string
+	}{
+		{name: "timeout", err: context.DeadlineExceeded, want: "timeout"},
+		{name: "canceled", err: context.Canceled, want: "canceled"},
+		{name: "connection refused", err: syscall.ECONNREFUSED, want: "connection_refused"},
+		{name: "connection reset", err: syscall.ECONNRESET, want: "connection_reset"},
+		{name: "host unreachable", err: syscall.EHOSTUNREACH, want: "host_unreachable"},
+		{name: "network unreachable", err: syscall.ENETUNREACH, want: "network_unreachable"},
+		{name: "address unavailable", err: syscall.EADDRNOTAVAIL, want: "address_unavailable"},
+		{name: "other", err: errors.New("unexpected"), want: "other"},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := classifyTransportError(tt.err); got != tt.want {
+				t.Errorf("classifyTransportError() = %q, want %q", got, tt.want)
+			}
+		})
+	}
+}
+
+func TestClassifyTransportError_DNS(t *testing.T) {
+	err := &net.DNSError{Err: "no such host", Name: "example.invalid"}
+
+	if got := classifyTransportError(err); got != "dns" {
+		t.Errorf("classifyTransportError() = %q, want dns", got)
+	}
+}
+
+func TestFormatTransportErrorSample_RedactsURL(t *testing.T) {
+	rawURL := "https://user:password@example.com/path?token=secret"
+	err := &url.Error{Op: "Get", URL: rawURL, Err: syscall.ECONNREFUSED}
+
+	got := formatTransportErrorSample(err, "connection_refused", rawURL)
+
+	if strings.Contains(got, "password") || strings.Contains(got, "secret") || strings.Contains(got, "user:") {
+		t.Errorf("sample contains sensitive URL data: %q", got)
+	}
+
+	if !strings.Contains(got, "connection_refused") {
+		t.Errorf("sample = %q, want category", got)
+	}
+}
+
+func TestHTTPLoadTester_CollectResults_LimitsTransportErrorSamples(t *testing.T) {
+	tester := newTestHTTPLoadTester(nil, 1024)
+
+	results := make([]RequestResult, 7)
+	for i := range results {
+		results[i] = RequestResult{
+			sent:                 true,
+			err:                  errors.New("connection refused"),
+			transportErrorType:   "connection_refused",
+			transportErrorSample: "connection_refused: connection refused",
+		}
+	}
+
+	result := aggregateRequestResults(tester, 7, 1, results)
+
+	if len(result.TransportErrorSamples) != 5 {
+		t.Errorf("transport error samples = %d, want 5", len(result.TransportErrorSamples))
 	}
 }
 

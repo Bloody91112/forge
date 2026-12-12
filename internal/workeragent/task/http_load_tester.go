@@ -8,11 +8,15 @@ import (
 	"fmt"
 	"forge/internal/workeragent/config"
 	"io"
+	"net"
 	"net/http"
+	"net/http/httptrace"
 	"net/url"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 
 	"golang.org/x/net/http/httpguts"
@@ -38,30 +42,38 @@ type HTTPLoadTesterPayload struct {
 }
 
 type HTTPLoadTesterResult struct {
-	TargetRPS           int     `json:"target_rps"`
-	ActualRPS           float64 `json:"actual_rps"`
-	TotalSent           int     `json:"total_sent"`
-	Completed           int     `json:"completed"`
-	TransportErrors     int     `json:"transport_errors"`
-	Dropped             int     `json:"dropped"`
-	SchedulerDropped    int     `json:"scheduler_dropped"`
-	SchedulerTotalLagMs float64 `json:"scheduler_total_lag_ms"`
-	AvgSchedulerLagMs   float64 `json:"avg_scheduler_lag_ms"`
-	ResponseTooLarge    int     `json:"response_too_large"`
-	LatencyTotalMs      float64 `json:"latency_total_ms"`
-	AvgLatencyMs        float64 `json:"avg_latency_ms"`
-	DurationSeconds     int     `json:"duration_seconds"`
+	TargetRPS             int            `json:"target_rps"`
+	ActualRPS             float64        `json:"actual_rps"`
+	TotalSent             int            `json:"total_sent"`
+	Completed             int            `json:"completed"`
+	TransportErrors       int            `json:"transport_errors"`
+	Dropped               int            `json:"dropped"`
+	SchedulerDropped      int            `json:"scheduler_dropped"`
+	SchedulerTotalLagMs   float64        `json:"scheduler_total_lag_ms"`
+	AvgSchedulerLagMs     float64        `json:"avg_scheduler_lag_ms"`
+	ResponseTooLarge      int            `json:"response_too_large"`
+	LatencyTotalMs        float64        `json:"latency_total_ms"`
+	AvgLatencyMs          float64        `json:"avg_latency_ms"`
+	DurationSeconds       int            `json:"duration_seconds"`
+	ActualDurationMs      float64        `json:"actual_duration_ms"`
+	RequestsWritten       int            `json:"requests_written"`
+	HTTPStatusCodes       map[string]int `json:"http_status_codes"`
+	TransportErrorTypes   map[string]int `json:"transport_error_types"`
+	TransportErrorSamples []string       `json:"transport_error_samples"`
 }
 
 type RequestResult struct {
-	sent             bool
-	startedAt        time.Time
-	finishedAt       time.Time
-	statusCode       int
-	err              error
-	responseTooLarge bool
-	schedulerDropped bool
-	schedulerLag     time.Duration
+	sent                 bool
+	startedAt            time.Time
+	finishedAt           time.Time
+	statusCode           int
+	err                  error
+	responseTooLarge     bool
+	schedulerDropped     bool
+	schedulerLag         time.Duration
+	requestsWritten      bool
+	transportErrorType   string
+	transportErrorSample string
 }
 
 type HTTPLoadTester struct {
@@ -137,24 +149,25 @@ func (t *HTTPLoadTester) HandleTask(ctx context.Context, inputTask Task) (Servic
 	requestsCh := make(chan RequestResult, *task.MaxInFlight)
 	totalResultCh := make(chan HTTPLoadTesterResult, 1)
 
-	t.client.CheckRedirect = func(req *http.Request, via []*http.Request) error {
-		return http.ErrUseLastResponse
-	}
-
 	go func() {
 		totalResultCh <- t.collectResults(task.TargetRPS, task.DurationSeconds, requestsCh)
 	}()
 
-	err := t.startTest(ctx, task, requestsCh)
+	actualDuration, err := t.startTest(ctx, task, requestsCh)
 
 	close(requestsCh)
 
 	totalResult := <-totalResultCh
+	totalResult.ActualDurationMs = float64(actualDuration) / float64(time.Millisecond)
+
+	if actualDuration > 0 {
+		totalResult.ActualRPS = float64(totalResult.TotalSent) / actualDuration.Seconds()
+	}
 
 	return ServiceResult{Result: totalResult}, err
 }
 
-func (t *HTTPLoadTester) startTest(ctx context.Context, task HTTPLoadTesterPayload, requestsCh chan<- RequestResult) error {
+func (t *HTTPLoadTester) startTest(ctx context.Context, task HTTPLoadTesterPayload, requestsCh chan<- RequestResult) (time.Duration, error) {
 	var wg sync.WaitGroup
 
 	startAt := time.Now()
@@ -222,6 +235,7 @@ loop:
 	}
 
 	<-deadlineCtx.Done()
+	actualDuration := time.Since(startAt)
 
 	if ctx.Err() != nil {
 		err = ctx.Err()
@@ -244,13 +258,15 @@ loop:
 	case <-requestsDone:
 	}
 
-	return err
+	return actualDuration, err
 }
 
 func (t *HTTPLoadTester) collectResults(targetRPS int, durationSeconds int, requestsCh <-chan RequestResult) HTTPLoadTesterResult {
 	total := HTTPLoadTesterResult{
-		TargetRPS:       targetRPS,
-		DurationSeconds: durationSeconds,
+		TargetRPS:           targetRPS,
+		DurationSeconds:     durationSeconds,
+		HTTPStatusCodes:     make(map[string]int),
+		TransportErrorTypes: make(map[string]int),
 	}
 
 	for rr := range requestsCh {
@@ -268,8 +284,27 @@ func (t *HTTPLoadTester) collectResults(targetRPS int, durationSeconds int, requ
 
 		total.TotalSent++
 
+		if rr.requestsWritten {
+			total.RequestsWritten++
+		}
+
+		if rr.statusCode > 0 {
+			total.HTTPStatusCodes[strconv.Itoa(rr.statusCode)]++
+		}
+
+		total.LatencyTotalMs += float64(rr.finishedAt.Sub(rr.startedAt)) / float64(time.Millisecond)
+
 		if rr.err != nil {
 			total.TransportErrors++
+
+			if rr.transportErrorType != "" {
+				total.TransportErrorTypes[rr.transportErrorType]++
+			}
+
+			if rr.transportErrorSample != "" && len(total.TransportErrorSamples) < 5 {
+				total.TransportErrorSamples = append(total.TransportErrorSamples, rr.transportErrorSample)
+			}
+
 			continue
 		}
 
@@ -278,16 +313,14 @@ func (t *HTTPLoadTester) collectResults(targetRPS int, durationSeconds int, requ
 		if rr.responseTooLarge {
 			total.ResponseTooLarge++
 		}
-
-		total.LatencyTotalMs += float64(rr.finishedAt.Sub(rr.startedAt)) / float64(time.Millisecond)
 	}
 
 	if durationSeconds > 0 {
 		total.ActualRPS = float64(total.TotalSent) / float64(durationSeconds)
 	}
 
-	if total.Completed > 0 {
-		total.AvgLatencyMs = total.LatencyTotalMs / float64(total.Completed)
+	if total.TotalSent > 0 {
+		total.AvgLatencyMs = total.LatencyTotalMs / float64(total.TotalSent)
 	}
 
 	totalScheduled := float64(targetRPS) * float64(durationSeconds)
@@ -401,13 +434,31 @@ func (t *HTTPLoadTester) sendRequest(ctx context.Context, task HTTPLoadTesterPay
 		}
 	}
 
+	var requestsWritten bool
+
+	trace := &httptrace.ClientTrace{
+		WroteRequest: func(info httptrace.WroteRequestInfo) {
+			if info.Err == nil {
+				requestsWritten = true
+			}
+		},
+	}
+
+	req = req.WithContext(httptrace.WithClientTrace(req.Context(), trace))
+
 	startedAt := time.Now()
 	resp, requestErr := t.client.Do(req)
 
 	result := RequestResult{
-		sent:      true,
-		startedAt: startedAt,
-		err:       requestErr,
+		sent:            true,
+		startedAt:       startedAt,
+		err:             requestErr,
+		requestsWritten: requestsWritten,
+	}
+
+	if requestErr != nil {
+		result.transportErrorType = classifyTransportError(requestErr)
+		result.transportErrorSample = formatTransportErrorSample(requestErr, result.transportErrorType, task.URL)
 	}
 
 	if resp != nil {
@@ -421,12 +472,77 @@ func (t *HTTPLoadTester) sendRequest(ctx context.Context, task HTTPLoadTesterPay
 			result.responseTooLarge = true
 		} else if result.err == nil {
 			result.err = bodyErr
+
+			if bodyErr != nil {
+				result.transportErrorType = "body_read"
+				result.transportErrorSample = formatTransportErrorSample(bodyErr, result.transportErrorType, task.URL)
+			}
 		}
 	}
 
 	result.finishedAt = time.Now()
 
 	return result
+}
+
+func classifyTransportError(err error) string {
+	if errors.Is(err, context.DeadlineExceeded) {
+		return "timeout"
+	}
+
+	if errors.Is(err, context.Canceled) {
+		return "canceled"
+	}
+
+	var dnsErr *net.DNSError
+	if errors.As(err, &dnsErr) {
+		return "dns"
+	}
+
+	switch {
+	case errors.Is(err, syscall.ECONNREFUSED):
+		return "connection_refused"
+	case errors.Is(err, syscall.ECONNRESET):
+		return "connection_reset"
+	case errors.Is(err, syscall.EHOSTUNREACH):
+		return "host_unreachable"
+	case errors.Is(err, syscall.ENETUNREACH):
+		return "network_unreachable"
+	case errors.Is(err, syscall.EADDRNOTAVAIL):
+		return "address_unavailable"
+	}
+
+	var netErr net.Error
+	if errors.As(err, &netErr) && netErr.Timeout() {
+		return "timeout"
+	}
+
+	return "other"
+}
+
+func formatTransportErrorSample(err error, category string, rawURL string) string {
+	var urlErr *url.Error
+	if errors.As(err, &urlErr) {
+		err = urlErr.Err
+	}
+
+	message := err.Error()
+
+	if parsedURL, parseErr := url.Parse(rawURL); parseErr == nil {
+		safeURL := *parsedURL
+		safeURL.User = nil
+		safeURL.RawQuery = ""
+		safeURL.Fragment = ""
+
+		message = strings.ReplaceAll(message, rawURL, safeURL.String())
+	}
+
+	sample := category + ": " + message
+	if len(sample) > 256 {
+		sample = sample[:256]
+	}
+
+	return sample
 }
 
 func isValidHTTPURL(rawURL string) bool {
